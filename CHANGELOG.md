@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- EnJade loads native `.npz` scenes, resolves joint and floating state columns, and supports packed resets and named link and plane-contact tensor sensors.
+
 - EnJade accepts native `enjade.SceneCfg`, compiled `enjade.Model` and optional `enjade_simulation_cfg` in `create_backend`.
 
 - Added the optional EnJade CUDA backend for fixed and floating URDFs with cloth, hybrid joint buffers, position and effort control, masked state writes, link tracking, contact wrenches and reset randomization.

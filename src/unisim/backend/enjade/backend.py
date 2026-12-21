@@ -15,6 +15,7 @@ from unisim.backend.base import (
     PublicStateWidths,
     RootStateLayout,
     SelectedResetPublication,
+    SensorReadFn,
     SimBackend,
     TensorDataPlane,
     TensorExecution,
@@ -73,11 +74,16 @@ class EnJadeBackend(SimBackend):
         enjade_solver_inner: int | None = None,
         enjade_cloth: Mapping[str, Any] | None = None,
         enjade_planes: Mapping[str, Any] | None = None,
+        enjade_sensors: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
+        if enjade_sensors and not enjade_joint_io:
+            raise ValueError("EnJade sensors require enjade_joint_io=True")
         if isinstance(scene, SceneCfg):
             require_scene_composition_support(scene, self.backend_type)
-            if Path(scene.model_file).suffix.lower() != ".urdf":
-                raise ValueError("enjade requires SceneCfg(model_file=...) with a .urdf file")
+            if Path(scene.model_file).suffix.lower() not in {".urdf", ".npz"}:
+                raise ValueError(
+                    "enjade requires SceneCfg(model_file=...) with a .urdf or .npz file"
+                )
             if (
                 scene.fragment_files
                 or scene.terrain is not None
@@ -86,7 +92,9 @@ class EnJadeBackend(SimBackend):
                 or scene.default_keyframe_name is not None
                 or scene.fixed_variant_plan is not None
             ):
-                raise NotImplementedError("enjade supports one URDF without scene overrides")
+                raise NotImplementedError(
+                    "enjade supports one URDF or native model without scene overrides"
+                )
         if enjade_device not in ("cuda", "cuda:0"):
             raise ValueError("EnJade uses cuda:0; select the GPU with CUDA_VISIBLE_DEVICES")
         if enjade_control_mode not in ("position", "effort"):
@@ -186,7 +194,9 @@ class EnJadeBackend(SimBackend):
                     raise dependencies.EnJadeDependencyError(
                         "Update EnJade to the articulation reset build"
                     )
-                self._art = Articulation(self._torch, self._sim, self._run, self._io, root)
+                self._art = Articulation(
+                    self._torch, self._sim, self._run, self._io, root, enjade_sensors
+                )
                 self._default = self._art.home
                 if body_state_required or tracked_body_names is not None:
                     self.get_tracked_body_views()
@@ -294,6 +304,8 @@ class EnJadeBackend(SimBackend):
             mask_selected_reset_full_refresh=enabled,
             reset_randomization=enabled,
             device_reset_randomization=enabled,
+            packed_reset=enabled,
+            packed_reset_fields=self.get_dr_capabilities().supported_reset_terms,
             selected_reset_publication=SelectedResetPublication.AUTHORITATIVE_VIEWS
             if enabled
             else None,
@@ -306,6 +318,13 @@ class EnJadeBackend(SimBackend):
             stream_event_ownership="Caller Torch stream and EnJade run synchronized before return",
         )
 
+    def bind_packed_reset(self, *, device: Any = None) -> Any:
+        """Stage joint, root and randomized field writes on the simulation device."""
+        from unisim.backend.packed_reset import PackedResetTransaction
+
+        self.get_state_views((), device)
+        return PackedResetTransaction(self, device=self._io.device)
+
     def get_public_state_widths(self) -> PublicStateWidths:
         return PublicStateWidths(len(self._default), self.num_dof_vel + 6 * self._floating)
 
@@ -314,6 +333,24 @@ class EnJadeBackend(SimBackend):
 
     def get_actuator_joint_names(self) -> tuple[str, ...]:
         return self._names
+
+    def get_joint_dof_pos_indices(self, names: Sequence[str]) -> np.ndarray:
+        """The native articulation has one control and one coordinate per joint."""
+        if isinstance(names, (str, bytes)):
+            raise TypeError("Expected a sequence of joint names")
+        return np.asarray([self._names.index(name) for name in names], dtype=np.int32)
+
+    def get_joint_dof_vel_indices(self, names: Sequence[str]) -> np.ndarray:
+        return self.get_joint_dof_pos_indices(names)
+
+    def get_joint_state_qpos_indices(self, names: Sequence[str]) -> np.ndarray:
+        return self.get_joint_dof_pos_indices(names) + (7 if self._floating else 0)
+
+    def get_joint_state_qvel_indices(self, names: Sequence[str]) -> np.ndarray:
+        return self.get_joint_dof_vel_indices(names) + (6 if self._floating else 0)
+
+    def get_joint_dof_indices(self, names: Sequence[str]) -> np.ndarray:
+        return self.get_joint_state_qvel_indices(names)
 
     def get_actuator_ctrl_range(self) -> np.ndarray:
         return np.tile(np.array([-np.inf, np.inf], dtype=np.float32), (self.num_actuators, 1))
@@ -421,6 +458,9 @@ class EnJadeBackend(SimBackend):
             return art.tracked(names)
 
     def get_sensor_view(self, name: str, device: Any = None) -> Any:
+        if self._art is not None and name in self._art.sensors.views:
+            self.get_state_views((), device)
+            return self._art.sensors.views[name]
         for prefix, field in (
             ("track_pos_w_", "pos_w"),
             ("track_quat_w_", "quat_w"),
@@ -432,6 +472,11 @@ class EnJadeBackend(SimBackend):
                     :, 0
                 ]
         raise KeyError(f"Unknown EnJade sensor {name}")
+
+    def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> SensorReadFn:
+        # SensorView validates host snapshots. Tensor consumers read the live views directly.
+        views = tuple(self.get_sensor_view(name) for name in names)
+        return lambda: self._torch.cat(views, dim=1).detach().cpu().numpy()
 
     def get_contact_wrench_views(
         self, geom_body: Any = None, device: Any = None

@@ -287,6 +287,83 @@ def floating(arm, cuda):
         backend.close()
 
 
+def test_named_joint_layout_and_packed_reset(floating, cuda):
+    b, t = floating, cuda
+    names = ("slide",)
+    np.testing.assert_array_equal(b.get_joint_dof_pos_indices(names), [0])
+    np.testing.assert_array_equal(b.get_joint_dof_vel_indices(names), [0])
+    np.testing.assert_array_equal(b.get_joint_dof_indices(names), [6])
+    np.testing.assert_array_equal(b.get_joint_state_qpos_indices(names), [7])
+    np.testing.assert_array_equal(b.get_joint_state_qvel_indices(names), [6])
+    with pytest.raises(ValueError):
+        b.get_joint_state_qpos_indices(("missing",))
+    transaction = b.bind_packed_reset(device="cuda:0")
+    state = b.get_state_views()
+    transaction.set_state_default(state["qpos"][0].clone(), state["qvel"][0].clone())
+    mask = t.tensor([False, True], device="cuda")
+    transaction.begin_state_mask(mask)
+    pos, vel = transaction.state_views()
+    pos[:, 7] = 0.03
+    vel[:, 6] = -0.1
+    transaction.write_model_field(
+        "kp", t.tensor([1], device="cuda"), t.tensor([[25.0]], device="cuda")
+    )
+    transaction.commit_mask(mask)
+    t.testing.assert_close(state["qpos"][:, 7], t.tensor([0.0, 0.03], device="cuda"))
+    t.testing.assert_close(state["qvel"][:, 6], t.tensor([0.0, -0.1], device="cuda"))
+    np.testing.assert_allclose(b.get_reset_term_default("kp"), [[20.0], [25.0]])
+
+
+def test_native_model_file_link_sensors_and_plane_contact(arm, cuda, tmp_path):
+    sdk = pytest.importorskip("enjade")
+    source = Path(arm).with_name("enjade_slider.urdf")
+    robot = tmp_path / "slider.urdf"
+    robot.write_text(
+        source.read_text().replace('<box size="0.2 0.2 0.1"/>', '<sphere radius="0.05"/>')
+    )
+    scene = sdk.SceneCfg(
+        robot=sdk.URDFCfg(path=robot, fixed_base=False, position=(0, 0, 0.055), analytic=True),
+        planes={"floor": sdk.PlaneCfg()},
+    )
+    path = tmp_path / "slider.npz"
+    scene.to_model().save(path)
+    sensors = {
+        "position": dict(kind="position", link="base", offset=(0.1, 0, 0)),
+        "up": dict(kind="upvector", link="base"),
+        "orientation": dict(kind="quaternion", link="base"),
+        "gyro": dict(kind="gyro", link="base", cutoff=1.0),
+        "speed": dict(kind="velocimeter", link="base", offset=(0.1, 0, 0)),
+        "foot": dict(kind="plane_contact", link="base", primitive=0),
+    }
+    b = create_backend(
+        "enjade",
+        SceneCfg(model_file=str(path)),
+        num_envs=2,
+        sim_dt=1 / 240,
+        enjade_sensors=sensors,
+        enjade_kp=20,
+        enjade_kd=1,
+    )
+    try:
+        view = b.bind_sensor_data(tuple(sensors))
+        assert view.dimensions == (3, 3, 4, 3, 3, 1)
+        foot = b.get_sensor_view("foot")
+        b.step_tensor(cuda.zeros((2, 1), device="cuda"), nsteps=16)
+        assert foot.bool().all()
+        state = b.get_state_views()
+        pos, vel = state["qpos"][:1].clone(), state["qvel"][:1].clone()
+        pos[0, :7] = cuda.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0], device="cuda")
+        vel.zero_()
+        vel[0, 5] = 2.0
+        b.set_state_tensor(cuda.tensor([1], device="cuda"), pos, vel)
+        np.testing.assert_allclose(
+            view.read()[1], [0.1, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0.2, 0, 0], atol=1e-5
+        )
+        assert foot[:, 0].tolist() == [1, 0]
+    finally:
+        b.close()
+
+
 def test_floating_root_and_merged_link_velocities(floating, cuda):
     b, t = floating, cuda
     state = b.get_state_views()

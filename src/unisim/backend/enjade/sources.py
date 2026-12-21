@@ -73,6 +73,11 @@ def resolve_source(
     path: str | None
     if isinstance(scene, SceneCfg):
         path = str(Path(scene.model_file).resolve(strict=True))
+        if Path(path).suffix.lower() == ".npz":
+            model, _, root = resolve_source(
+                sdk, sdk.Model.load(path), fixed, position, quaternion, cloth, planes
+            )
+            return model, path, root
         robot = sdk.URDFCfg(
             path=path,
             fixed_base=True if fixed is None else fixed,

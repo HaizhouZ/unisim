@@ -70,6 +70,8 @@ Pass either native object in the same slot as UniSim’s `SceneCfg`. Set the bas
 
 A compiled model retains collision exclusions and per-joint position gains, including zeros, unless you override the gains. It has no source path. Use one named articulation in metres with revolute or prismatic joints, 6D rigid bodies and no MPM particles. Missing link transforms trigger a warning and affected bodies use their COM frames. Analytic collisions support stepping but lack contact wrench queries.
 
+To retain a file path, pass `SceneCfg(model_file="robot.npz")` with a native file produced by `enjade.Model.save`. The model supplies its initial pose, planes and per-joint gains. An in-memory model has no source path.
+
 ## Control and state
 
 - Each moving URDF joint supplies one control in `get_actuator_joint_names()` order. Pass contiguous finite float32 CUDA controls shaped `[num_envs, num_actuators]`. One command is held across all substeps.
@@ -114,6 +116,21 @@ Reset terms include gravity, absolute body mass and, in position mode, kp and kd
 Body views use the committed maximal coordinates directly. The adapter converts between COM and link frames and packs tensors. For joint resets EnJade shares the trajectory driver’s joint transforms to populate rigid state. Contact queries use CuTe DSL to reduce native contact slots on the GPU. Rebuild EnJade after upgrading.
 
 Construction, first binding, stepping and resets can alternate between normal Torch execution and `torch.inference_mode()`. The first `get_contact_wrench_views(geom_body)` call stores an independent assignment. Later calls may omit it or pass equal integer IDs. Different values raise an error, including when the original array was edited in place. Editing the caller's array leaves the bound mapping unchanged.
+
+## Named sensors and packed resets
+
+With joint I/O enabled, pass `enjade_sensors` to `create_backend`. Each name maps to a `link`, a `kind` and the options for that kind. The `track_` prefix is reserved for built-in link views.
+
+| Kind | Output and options |
+| --- | --- |
+| `position`, `quaternion` | World position or wxyz orientation. Position accepts a link-local `offset` in metres. |
+| `gyro`, `upvector` | Local angular velocity in rad/s with optional per-axis `cutoff`, or local +Z in world coordinates. |
+| `velocimeter` | Local velocity in m/s at a link-local `offset`, including rotation about the link origin. |
+| `plane_contact` | A scalar flag from the native active slot of a sphere on a fully analytic body. Set the zero-based `primitive` index on the body and optional `plane` index (default 0). |
+
+For example, `enjade_sensors={"imu": {"kind": "gyro", "link": "base"}}` binds a gyroscope. Read `backend.get_sensor_view("imu")` for a live CUDA tensor. `bind_sensor_data` provides explicit host snapshots. Plane flags do not provide contact forces.
+
+Use `bind_packed_reset(device="cuda:0")` for selected state and model-field writes. Query `get_tensor_capabilities().packed_reset_fields` for the available fields. Joint DoF indices are relative to the joint section. Full state indices include the floating root's seven position and six velocity columns.
 
 ## Limits
 

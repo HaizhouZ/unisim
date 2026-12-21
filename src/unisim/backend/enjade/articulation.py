@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -11,10 +12,19 @@ from unisim.backend.base import ContactWrenchViews, TrackedBodyStateViews
 from unisim.utils import math as rotation
 
 from .contacts import ContactProjection
+from .sensors import Sensors
 
 
 class Articulation:
-    def __init__(self, torch: Any, sim: Any, run: Any, io: Any, root: int | None):
+    def __init__(
+        self,
+        torch: Any,
+        sim: Any,
+        run: Any,
+        io: Any,
+        root: int | None,
+        sensors: Mapping[str, Mapping[str, Any]] | None = None,
+    ):
         self.t = torch
         self.device = io.device
         self.sim = sim
@@ -59,9 +69,11 @@ class Articulation:
         self.ang = torch.empty_like(self.pos)
         self.views = dict(io.views)
         self._reset: Any = None
+        self.sensors = Sensors(self, sensors or {})
         if self.floating:
             self.views["qpos"] = self.empty(self.n, 7 + self.j)
             self.views["qvel"] = self.empty(self.n, 6 + self.j)
+        if self.floating or sensors:
             self._bind_bodies()
         self.home = self.views["qpos"][0].detach().cpu().numpy().copy()
         self.defaults = {
@@ -102,6 +114,7 @@ class Articulation:
         self.lin.copy_(
             self.velocity.index_select(1, self.indices) + t.linalg.cross(self.ang, offset)
         )
+        self.sensors.publish(self)
         if self.floating:
             p, v = self.views["qpos"], self.views["qvel"]
             p[:, :3].copy_(self.pos[:, self.root_index])

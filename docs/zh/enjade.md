@@ -70,6 +70,8 @@ backend.close()
 
 编译模型保留碰撞排除关系和各关节的位置控制增益，包括零增益。可显式覆盖增益。模型没有源文件路径。当前支持以米为单位、由旋转或移动关节连接的单棵具名关节树，使用 6D 刚体，不含 MPM 粒子。缺少 link 变换时会发出警告，对应刚体使用质心坐标系。解析碰撞支持步进，暂不支持接触力和力矩查询。
 
+要保留文件路径，可用 `SceneCfg(model_file="robot.npz")` 传入由 `enjade.Model.save` 保存的原生模型。模型提供初始姿态、平面和各关节增益。直接传入内存中的模型时没有源文件路径。
+
 ## 控制与状态
 
 - 每个可动 URDF 关节对应一个控制量，按 `get_actuator_joint_names()` 排列。输入为连续、数值有限的 float32 CUDA 张量，形状为 `[num_envs, num_actuators]`。一次调用的所有子步使用同一条指令。
@@ -114,6 +116,21 @@ finally:
 读取刚体状态直接使用 EnJade 已提交的最大坐标。适配器只做质心与 link 原点之间的坐标转换和张量布局转换。以关节状态重置时，EnJade 复用轨迹驱动的关节变换生成刚体状态。接触力查询在 GPU 上用 CuTe DSL 聚合原生接触数据。升级后请重新编译 EnJade。
 
 构造后端、首次绑定视图、步进和重置可以在 Torch 的普通模式与 `torch.inference_mode()` 之间切换。首次调用 `get_contact_wrench_views(geom_body)` 会保存一份独立的映射。后续调用可省略参数或传入内容相同的整数数组。传入不同内容会报错，包括修改后再次传入原数组。修改调用方数组不会改变已经绑定的映射。
+
+## 具名传感器与批量重置
+
+启用关节缓冲区时，可向 `create_backend` 传入 `enjade_sensors`。每个名称对应 `link`、`kind` 和该类型的选项。`track_` 前缀保留给内置连杆视图。
+
+| 类型 | 输出与选项 |
+| --- | --- |
+| `position`、`quaternion` | 世界位置或 wxyz 姿态。位置可指定以米为单位的连杆局部偏移 `offset`。 |
+| `gyro`、`upvector` | 局部角速度（rad/s），可用 `cutoff` 对各分量限幅，或局部 +Z 轴的世界方向。 |
+| `velocimeter` | 连杆局部偏移 `offset` 处的局部速度（m/s），包含绕连杆原点旋转产生的速度。 |
+| `plane_contact` | 纯解析刚体上球体的原生平面接触标记。指定刚体内从零开始的 `primitive` 索引，可选 `plane` 索引，默认为 0。 |
+
+例如，`enjade_sensors={"imu": {"kind": "gyro", "link": "base"}}` 绑定一个陀螺仪。调用 `backend.get_sensor_view("imu")` 获取实时 CUDA 张量，调用 `bind_sensor_data` 显式读取主机快照。平面接触标记不提供接触力。
+
+通过 `bind_packed_reset(device="cuda:0")` 可为选中环境批量写入状态和模型参数。可用字段见 `get_tensor_capabilities().packed_reset_fields`。关节自由度索引相对于关节区段。完整状态索引包含浮动基座的七个位置列和六个速度列。
 
 ## 限制
 
