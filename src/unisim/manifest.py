@@ -35,6 +35,7 @@ ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
     # dependency/worker diagnostic when the optional SDK is not installed.
     AdapterSpec("drake", "drake", "available"),
     AdapterSpec("mjwarp", "mjwarp", "available"),
+    AdapterSpec("enjade", "enjade", "available"),
     AdapterSpec("newton", "newton", "available"),
     AdapterSpec("superdex", "superdex", "available"),
     AdapterSpec("genesis", "genesis", "available"),

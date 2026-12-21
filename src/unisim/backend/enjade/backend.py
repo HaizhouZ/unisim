@@ -1,0 +1,557 @@
+"""Articulated URDF robots with optional EnJade cloth and contact planes."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from unisim.backend.base import (
+    ContactWrenchViews,
+    PreStepControlFn,
+    PublicStateWidths,
+    RootStateLayout,
+    SelectedResetPublication,
+    SimBackend,
+    TensorDataPlane,
+    TensorExecution,
+    TensorLifecycleCapabilities,
+    TrackedBodyStateViews,
+)
+from unisim.capabilities.declarations import CapabilityReport, SupportLevel
+from unisim.capabilities.inspection import (
+    REPORT_FIELDS,
+    ConfigurationField,
+    ConfigurationProvenance,
+    ImportReport,
+)
+from unisim.dr.types import DomainRandomizationCapabilities, TensorResetRandomizationPayload
+from unisim.errors import BackendCapability, BackendError
+from unisim.scene.config import SceneCfg, require_scene_composition_support
+
+from . import dependencies
+from .articulation import Articulation
+from .sources import resolve_source, simulation_config
+from .tensor_io import TensorIO
+
+if TYPE_CHECKING:
+    import enjade
+
+
+def _positive(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 0 < value < 2**31:
+        raise ValueError(f"{name} must be a positive int32")
+    return int(value)
+
+
+class EnJadeBackend(SimBackend):
+    """One control per moving joint, in EnJade model order."""
+
+    backend_type = "enjade"
+
+    def __init__(
+        self,
+        scene: SceneCfg | enjade.SceneCfg | enjade.Model,
+        num_envs: int = 1,
+        sim_dt: float | None = None,
+        *,
+        enjade_simulation_cfg: enjade.SimulationCfg | None = None,
+        enjade_joint_io: bool = True,
+        body_state_required: bool = False,
+        tracked_body_names: Sequence[str] | None = None,
+        enjade_device: str = "cuda:0",
+        enjade_fixed_base: bool | None = None,
+        enjade_base_position: tuple[float, float, float] | None = None,
+        enjade_base_quaternion: tuple[float, float, float, float] | None = None,
+        enjade_control_mode: str = "position",
+        enjade_kp: float | None = None,
+        enjade_kd: float | None = None,
+        enjade_sweeps: int | None = None,
+        enjade_solver_inner: int | None = None,
+        enjade_cloth: Mapping[str, Any] | None = None,
+        enjade_planes: Mapping[str, Any] | None = None,
+    ) -> None:
+        if isinstance(scene, SceneCfg):
+            require_scene_composition_support(scene, self.backend_type)
+            if Path(scene.model_file).suffix.lower() != ".urdf":
+                raise ValueError("enjade requires SceneCfg(model_file=...) with a .urdf file")
+            if (
+                scene.fragment_files
+                or scene.terrain is not None
+                or scene.entities
+                or scene.visual_model_file is not None
+                or scene.default_keyframe_name is not None
+                or scene.fixed_variant_plan is not None
+            ):
+                raise NotImplementedError("enjade supports one URDF without scene overrides")
+        if enjade_device not in ("cuda", "cuda:0"):
+            raise ValueError("EnJade uses cuda:0; select the GPU with CUDA_VISIBLE_DEVICES")
+        if enjade_control_mode not in ("position", "effort"):
+            raise ValueError("enjade_control_mode must be position or effort")
+        for gain in (enjade_kp, enjade_kd):
+            if gain is not None and (
+                not np.isfinite(gain) or not 0 <= gain <= np.finfo(np.float32).max
+            ):
+                raise ValueError("EnJade gains must be finite nonnegative float32 values")
+        if sim_dt is not None and (not np.isfinite(sim_dt) or sim_dt <= 0):
+            raise ValueError("sim_dt must be positive and finite")
+        self._count = _positive(num_envs, "num_envs")
+        if enjade_sweeps is not None:
+            _positive(enjade_sweeps, "enjade_sweeps")
+        if enjade_solver_inner is not None:
+            _positive(enjade_solver_inner, "enjade_solver_inner")
+        if not isinstance(enjade_joint_io, bool):
+            raise TypeError("enjade_joint_io must be bool")
+        if enjade_fixed_base is not None and not isinstance(enjade_fixed_base, bool):
+            raise TypeError("enjade_fixed_base must be bool")
+        if not enjade_joint_io and (
+            enjade_fixed_base is False or body_state_required or tracked_body_names
+        ):
+            raise NotImplementedError("Floating roots and body tracking require enjade_joint_io")
+        self._tracked_names = tuple(tracked_body_names) if tracked_body_names else None
+        self._art: Articulation | None = None
+        sdk, self._torch = dependencies.load_runtime(joint_io=enjade_joint_io)
+        self._file: str | None
+        self._closed = False
+        # Long-lived buffers must remain writable when rollout and reset
+        # alternate between inference mode and normal Torch execution.
+        with self._torch.cuda.device(0), self._torch.inference_mode(False), self._torch.no_grad():
+            cfg = simulation_config(
+                sdk, enjade_simulation_cfg, sim_dt, enjade_sweeps, enjade_solver_inner
+            )
+            source, self._file, root = resolve_source(
+                sdk,
+                scene,
+                enjade_fixed_base,
+                enjade_base_position,
+                enjade_base_quaternion,
+                enjade_cloth,
+                enjade_planes,
+            )
+            self._floating = root is not None
+            if self._floating and not enjade_joint_io:
+                raise NotImplementedError("Floating roots require enjade_joint_io")
+            compiled = isinstance(source, sdk.Model)
+            self._compiled = compiled
+            if not compiled:
+                enjade_kp = 20.0 if enjade_kp is None else enjade_kp
+                enjade_kd = 1.0 if enjade_kd is None else enjade_kd
+            try:
+                self._sim = sdk.Simulation(source, cfg=cfg, num_envs=self._count)
+                self._contact_supported = not (
+                    self.model.analytic_collision
+                    or self.model.contact.reference_area
+                    or self._sim.worlds[0].contact_sites is not None
+                )
+                self._names = tuple(self.model.joint_names)
+                if not self._names or len(self._names) != len(self.model.joints):
+                    raise ValueError("enjade requires named moving joints")
+                for world in self._sim.worlds:
+                    control = world.joint_control
+                    if enjade_control_mode == "effort":
+                        control[:, :2].zero_()
+                        control[:, 3:].zero_()
+                    elif enjade_joint_io or compiled:
+                        if enjade_kp is not None:
+                            control[:, 3].fill_(float(enjade_kp))
+                        if enjade_kd is not None:
+                            control[:, 4].fill_(float(enjade_kd))
+                    if compiled and not enjade_joint_io:
+                        # The legacy reset graph restores this snapshot, not joint I/O.
+                        world.initial_control.copy_(control)
+                if enjade_joint_io:
+                    self._run = self._sim.capture_run(joint_io=enjade_control_mode)
+                else:
+                    self._run = self._sim.capture_run()
+                if enjade_joint_io and getattr(self._run, "joint_io", None) is None:
+                    raise dependencies.EnJadeDependencyError("EnJade did not bind joint buffers")
+                self._io = TensorIO(
+                    self._torch,
+                    self._sim,
+                    self._run,
+                    0 if enjade_control_mode == "position" else 2,
+                    float(enjade_kp or 0),
+                    float(enjade_kd or 0),
+                    preserve_control=compiled and enjade_control_mode == "position",
+                )
+            except (OSError, ImportError) as exc:
+                raise dependencies.EnJadeDependencyError(f"{dependencies.HINT} {exc}") from exc
+            if enjade_joint_io:
+                if not hasattr(self._run, "bind_articulation_reset") or not hasattr(
+                    self.model, "link_frames"
+                ):
+                    raise dependencies.EnJadeDependencyError(
+                        "Update EnJade to the articulation reset build"
+                    )
+                self._art = Articulation(self._torch, self._sim, self._run, self._io, root)
+                self._default = self._art.home
+                if body_state_required or tracked_body_names is not None:
+                    self.get_tracked_body_views()
+            else:
+                self._default = self._io.views["qpos"][0].cpu().numpy().copy()
+        self._import_report = ImportReport(
+            self.backend_type,
+            (
+                ConfigurationField(
+                    "dt",
+                    float(cfg.dt),
+                    self._sim.dt,
+                    "exact",
+                    (ConfigurationProvenance("engine_readback", "Simulation.dt"),),
+                    unit="s",
+                ),
+                ConfigurationField(
+                    "gravity",
+                    requested=(0.0, 0.0, -9.81) if cfg.gravity is None else tuple(cfg.gravity),
+                    effective=tuple(float(x) for x in self._sim.gravity),
+                    difference="exact",
+                    unit="m/s^2",
+                    frame="world",
+                    provenance=(ConfigurationProvenance("engine_readback", "Simulation.gravity"),),
+                ),
+                ConfigurationField(
+                    "actuator_mapping",
+                    enjade_control_mode,
+                    enjade_control_mode,
+                    "exact",
+                    (ConfigurationProvenance("adapter_setting", "enjade_control_mode"),),
+                ),
+                ConfigurationField(
+                    "enjade_joint_io",
+                    enjade_joint_io,
+                    getattr(self._run, "joint_io", None) is not None,
+                    "exact",
+                    (ConfigurationProvenance("engine_readback", "DeviceRunAlgo.joint_io"),),
+                ),
+                ConfigurationField(
+                    "enjade_fixed_base",
+                    not self._floating,
+                    not self._floating,
+                    "exact",
+                    (ConfigurationProvenance("adapter_setting", "enjade_fixed_base"),),
+                ),
+                *(
+                    ConfigurationField(name, reason="No EnJade readback for this field")
+                    for name in REPORT_FIELDS
+                    if name not in {"gravity", "dt", "actuator_mapping"}
+                ),
+            ),
+        )
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise BackendError("EnJade backend is closed")
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            if getattr(self._sim, "viewer", None) is not None:
+                self._sim.close_viewer()
+            self._art = None
+            del self._io, self._run, self._sim
+
+    @property
+    def model(self) -> Any:
+        self._check_open()
+        return self._sim.worlds[0].model
+
+    @property
+    def num_envs(self) -> int:
+        return self._count
+
+    @property
+    def num_actuators(self) -> int:
+        return len(self._names)
+
+    @property
+    def num_dof_vel(self) -> int:
+        return len(self._names)
+
+    @property
+    def capability_flags(self) -> frozenset[BackendCapability]:
+        return frozenset(
+            {
+                BackendCapability.RESET,
+                BackendCapability.SELECTED_RESET,
+                BackendCapability.STATE_READ,
+                *([BackendCapability.STATE_WRITE] if self._art is not None else []),
+            }
+        )
+
+    def get_tensor_execution(self) -> TensorExecution:
+        return TensorExecution.DEVICE_RESIDENT
+
+    def get_tensor_capabilities(self) -> TensorLifecycleCapabilities:
+        enabled = self._art is not None
+        return TensorLifecycleCapabilities(
+            sensor_views=enabled,
+            tracked_body_views=enabled,
+            selected_reset=enabled,
+            mask_selected_reset=enabled,
+            mask_selected_reset_full_refresh=enabled,
+            reset_randomization=enabled,
+            device_reset_randomization=enabled,
+            selected_reset_publication=SelectedResetPublication.AUTHORITATIVE_VIEWS
+            if enabled
+            else None,
+            execution=self.get_tensor_execution(),
+            data_plane=TensorDataPlane.DIRECT,
+            torch_devices=("cuda",),
+            state_views=True,
+            stepping=True,
+            state_fields=frozenset({"qpos", "qvel", "ctrl"}),
+            stream_event_ownership="Caller Torch stream and EnJade run synchronized before return",
+        )
+
+    def get_public_state_widths(self) -> PublicStateWidths:
+        return PublicStateWidths(len(self._default), self.num_dof_vel + 6 * self._floating)
+
+    def get_actuator_names(self) -> tuple[str, ...]:
+        return self._names
+
+    def get_actuator_joint_names(self) -> tuple[str, ...]:
+        return self._names
+
+    def get_actuator_ctrl_range(self) -> np.ndarray:
+        return np.tile(np.array([-np.inf, np.inf], dtype=np.float32), (self.num_actuators, 1))
+
+    def get_joint_range(self, *, names: Sequence[str] | None = None) -> np.ndarray | None:
+        self._reject_named_joint_ranges(names, "get_joint_range")
+        return None
+
+    def get_body_ids(self, names: Sequence[str]) -> np.ndarray:
+        return np.asarray([self.model.body_id(name) for name in names], dtype=np.int32)
+
+    def get_keyframe_qpos(self, name: str) -> np.ndarray:
+        raise NotImplementedError("URDF has no named keyframes")
+
+    def get_scene_model_file(self) -> str | None:
+        return self._file
+
+    def get_default_qpos(self) -> np.ndarray:
+        return self._default.copy()
+
+    def get_default_dof_pos(self) -> np.ndarray:
+        return self._default[-self.num_actuators :].copy()
+
+    def get_init_qvel(self) -> np.ndarray:
+        return np.zeros(self.get_public_state_widths().nv, dtype=np.float32)
+
+    def get_capabilities(self, *, profile: str = "default") -> CapabilityReport:
+        report = super().get_capabilities(profile=profile)
+        if profile != "default":
+            return report
+        flags = {
+            "root.fixed": not self._floating,
+            "root.free": self._floating,
+            "contact.query": self._art is not None and self._contact_supported,
+            "reset.state": self._art is not None,
+            "tensor.tracked_body_views": self._art is not None,
+            "tensor.sensor_views": self._art is not None,
+            "tensor.selected_reset": self._art is not None,
+            "tensor.selected_reset_publication": self._art is not None,
+            "tensor.reset_randomization": self._art is not None,
+            "tensor.device_reset_randomization": self._art is not None,
+        }
+        if self._compiled:
+            flags["asset.urdf"] = False
+        return replace(
+            report,
+            declarations=tuple(
+                replace(
+                    item,
+                    support=SupportLevel.EXACT if flags[item.feature] else SupportLevel.UNSUPPORTED,
+                    conditions=(),
+                    reason="EnJade input, collision geometry and joint I/O configuration",
+                )
+                if item.feature in flags
+                else item
+                for item in report.declarations
+            ),
+        )
+
+    def get_dr_capabilities(self) -> DomainRandomizationCapabilities:
+        terms = frozenset(self._art.defaults) if self._art is not None else frozenset()
+        return DomainRandomizationCapabilities(
+            supported_reset_terms=terms, supports_actuator_gain_masks="kp" in terms
+        )
+
+    def _articulation(self) -> Articulation:
+        self._check_open()
+        if self._art is None:
+            raise NotImplementedError("EnJade articulation state requires enjade_joint_io=True")
+        return self._art
+
+    def get_root_state_layout(self, root_body_name: str) -> RootStateLayout:
+        if not self._floating or root_body_name != self._articulation().root:
+            raise NotImplementedError(f"{root_body_name} is not a floating root")
+        return RootStateLayout(tuple(range(7)), tuple(range(6)))
+
+    def get_reset_term_default(self, term: str) -> np.ndarray:
+        values = self._articulation().current
+        if term not in values:
+            raise NotImplementedError(f"Unsupported EnJade reset term {term}")
+        result = values[term].cpu().numpy()
+        return result[0].copy() if np.all(result == result[:1]) else result.copy()
+
+    def get_gravity(self) -> np.ndarray:
+        return self.get_reset_term_default("gravity")
+
+    def get_body_mass(self) -> np.ndarray:
+        return self.get_reset_term_default("body_mass")
+
+    def get_geom_names(self) -> tuple[str, ...]:
+        return self._articulation().names
+
+    def get_geom_body_ids(self) -> np.ndarray:
+        return np.arange(len(self.get_geom_names()), dtype=np.int32)
+
+    def get_tracked_body_views(
+        self, body_names: Sequence[str] | None = None, device: Any = None
+    ) -> TrackedBodyStateViews:
+        self.get_state_views((), device)
+        art = self._articulation()
+        if isinstance(body_names, (str, bytes)):
+            raise TypeError("Expected a sequence of body names")
+        names = (self._tracked_names or art.links) if body_names is None else tuple(body_names)
+        with self._torch.cuda.device(0), self._torch.inference_mode(False), self._torch.no_grad():
+            return art.tracked(names)
+
+    def get_sensor_view(self, name: str, device: Any = None) -> Any:
+        for prefix, field in (
+            ("track_pos_w_", "pos_w"),
+            ("track_quat_w_", "quat_w"),
+            ("track_linvel_w_", "lin_vel_w"),
+            ("track_angvel_w_", "ang_vel_w"),
+        ):
+            if name.startswith(prefix):
+                return getattr(self.get_tracked_body_views((name[len(prefix) :],), device), field)[
+                    :, 0
+                ]
+        raise KeyError(f"Unknown EnJade sensor {name}")
+
+    def get_contact_wrench_views(
+        self, geom_body: Any = None, device: Any = None
+    ) -> ContactWrenchViews:
+        self.get_state_views((), device)
+        if not self._contact_supported:
+            raise NotImplementedError("EnJade contact wrenches require uncompressed mesh contacts")
+        with self._torch.cuda.device(0), self._torch.inference_mode(False), self._torch.no_grad():
+            return self._articulation().contacts(geom_body)
+
+    def set_state_tensor(
+        self,
+        env_indices: Any,
+        qpos: Any,
+        qvel: Any,
+        randomization: TensorResetRandomizationPayload | None = None,
+    ) -> dict | None:
+        self._write(env_indices, qpos, qvel, randomization, False)
+        return None
+
+    def set_state_tensor_mask(
+        self,
+        reset_mask: Any,
+        qpos: Any,
+        qvel: Any,
+        randomization: TensorResetRandomizationPayload | None = None,
+        *,
+        full_refresh: bool = False,
+    ) -> dict | None:
+        self._write(reset_mask, qpos, qvel, randomization, True)
+        return None
+
+    def _write(self, ids: Any, qpos: Any, qvel: Any, randomization: Any, masked: bool) -> None:
+        art = self._articulation()
+        with self._torch.cuda.device(0), self._torch.inference_mode(False), self._torch.no_grad():
+            art.write(ids, qpos, qvel, randomization, masked)
+            self._finish()
+
+    def get_state_views(
+        self, fields: tuple[str, ...] | str | None = None, device: Any | None = None
+    ) -> Mapping[str, Any]:
+        self._check_open()
+        if device is not None:
+            target = self._torch.device(device)
+            if target.type == "cuda" and target.index is None:
+                target = self._torch.device("cuda", self._torch.cuda.current_device())
+            if target != self._io.device:
+                raise ValueError(f"Expected {self._io.device}")
+        selected = (fields,) if isinstance(fields, str) else fields
+        views = self._art.views if self._art is not None else self._io.views
+        if selected is None:
+            return dict(views)
+        if set(selected) - views.keys():
+            raise NotImplementedError(f"Unsupported EnJade state fields: {selected}")
+        return {k: views[k] for k in selected}
+
+    def get_deformable_views(self, name: str) -> Mapping[str, Any]:
+        """Return live CUDA positions and velocities of a named cloth."""
+        self._check_open()
+        return dict(self._io.cloth[name])
+
+    def _finish(self) -> None:
+        status = self._run.result()
+        if status["error"]:
+            raise BackendError(f"EnJade device run failed: {status}")
+        self._io.refresh()
+        if self._art is not None:
+            self._art.refresh()
+
+    def set_pre_step_control(self, fn: PreStepControlFn | None) -> None:
+        if fn is not None:
+            raise NotImplementedError("EnJade graph stepping cannot run host control callbacks")
+
+    def step_tensor(self, ctrl: Any, nsteps: int = 1) -> dict | None:
+        self._check_open()
+        steps = _positive(nsteps, "nsteps")
+        with self._torch.cuda.device(0):
+            self._io.upload(ctrl)
+            self._run.launch(steps)
+            self._finish()
+        return None
+
+    def reset_default(
+        self, env_ids: Sequence[int] | np.ndarray | None = None, *, mask: Any = None
+    ) -> None:
+        """Restore selected initial episodes in place, including cloth and controller targets."""
+        self._check_open()
+        with self._torch.cuda.device(0):
+            if mask is not None:
+                torch = self._torch
+                if (
+                    env_ids is not None
+                    or not isinstance(mask, torch.Tensor)
+                    or mask.device != self._io.device
+                    or mask.dtype != torch.bool
+                    or mask.shape != (self.num_envs,)
+                    or not mask.is_contiguous()
+                ):
+                    raise ValueError(
+                        "Provide only a contiguous CUDA bool mask of shape (num_envs,)"
+                    )
+                self._io.mask.copy_(mask)
+                torch.cuda.current_stream(self._io.device).synchronize()
+                self._run.reset(mask=self._run.reset_mask)
+            else:
+                ids = None if env_ids is None else self._validate_env_ids(env_ids)
+                self._run.reset(env_ids=ids)
+                if self._art is not None:
+                    mask = self._torch.ones(
+                        self.num_envs, dtype=self._torch.bool, device=self._io.device
+                    )
+                    if ids is not None:
+                        mask.zero_()
+                        mask[self._torch.as_tensor(ids, device=self._io.device)] = True
+            self._finish()
+            if self._art is not None:
+                self._art.restore(mask)
+
+    def _host_reset_default(self, env_ids: np.ndarray | None = None) -> None:
+        self.reset_default(env_ids)
+
+    def _host_reset(self, env_ids: np.ndarray | None = None) -> None:
+        self.reset_default(env_ids)

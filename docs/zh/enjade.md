@@ -1,0 +1,120 @@
+# EnJade CUDA 后端
+
+[English](../en/enjade.md) | [中文](enjade.md)
+
+## 安装
+
+使用 Linux、NVIDIA GPU、CUDA 版 Torch 和针对可见 GPU 架构编译的 EnJade。适配器面向 EnJade 0.1.0（产物 ABI 5），需要批量关节读写、掩码重置和接触力核函数。请从同一份源码构建原生产物和 Python 包。请按 EnJade 构建指南安装引擎和机器人依赖。编译需要 Python 3.13、CUDA Toolkit 13+、Clang 22+、CMake 和 Ninja。`enjade` 是标识外部运行环境的空 extra，不会安装 SDK 或 Torch。
+
+在已安装 CUDA Torch 的环境中，进入 UniSim 仓库，假设 EnJade 仓库与它同级，运行以下命令。
+
+```bash
+python -m pip install -e '.[enjade]' '../enjade[robot]'
+python scripts/diagnostics/check_support.py --runtime enjade
+```
+
+## 运行批量仿真
+
+示例包含测试机械臂、地面和一块自由布料。省略两个映射即可只仿真机器人。启动 Python 前可用 `CUDA_VISIBLE_DEVICES` 选择显卡。EnJade 使用逻辑设备 `cuda:0`。
+
+```python
+import enjade
+import torch
+from unisim import create_backend
+from unisim.scene import SceneCfg
+
+backend = create_backend(
+    "enjade",
+    SceneCfg(model_file="tests/contract/fixtures/enjade_arm.urdf"),
+    num_envs=2,
+    sim_dt=1 / 120,
+    enjade_sweeps=5,
+    enjade_solver_inner=10,
+    enjade_cloth={"sheet": enjade.ClothCfg(position=(0.3, 0, 0.15))},
+    enjade_planes={"floor": enjade.PlaneCfg()},
+)
+try:
+    state = backend.get_state_views()
+    sheet = backend.get_deformable_views("sheet")
+    ctrl = torch.tensor([[-0.3], [0.3]], dtype=torch.float32, device="cuda:0")
+    backend.step_tensor(ctrl, nsteps=4)
+    print(state["qpos"], sheet["positions"].shape)
+    backend.reset_default(mask=torch.tensor([True, False], device="cuda:0"))
+finally:
+    backend.close()
+```
+
+## EnJade 原生输入
+
+```python
+import enjade
+from unisim import create_backend
+
+scene = enjade.SceneCfg(robot=enjade.URDFCfg(
+    path="tests/contract/fixtures/enjade_slider.urdf",
+    fixed_base=False, self_collision=False, position=(0, 0, 0.6),
+))
+cfg = enjade.SimulationCfg(dt=1 / 240, sweeps=5)
+backend = create_backend("enjade", scene, num_envs=16, enjade_simulation_cfg=cfg)
+backend.close()
+
+model = scene.to_model()  # or enjade.Model.load("g1.npz")
+backend = create_backend("enjade", model, num_envs=16, enjade_simulation_cfg=cfg,
+                         enjade_kp=20, enjade_kd=1)
+backend.close()
+```
+
+公共工厂的 `scene` 类型提示只声明 UniSim 的 `SceneCfg`。直接传原生对象时，静态检查器可能报类型错误。需要原生类型提示时可调用 `unisim.EnJadeBackend(model, num_envs=16, enjade_simulation_cfg=cfg)`。
+
+在原来传 UniSim `SceneCfg` 的位置直接传原生场景或模型。基座位姿、布料和地面由原生输入定义。重复传这些参数或传入冲突的 `enjade_fixed_base` 会报错。显式传入的 `sim_dt`、`enjade_sweeps` 和 `enjade_solver_inner` 优先，调用方的原生配置保持不变。未传仿真配置时，默认步长为 0.01 秒。
+
+编译模型保留碰撞排除关系和各关节的位置控制增益，包括零增益。可显式覆盖增益。模型没有源文件路径。当前支持以米为单位、由旋转或移动关节连接的单棵具名关节树，使用 6D 刚体，不含 MPM 粒子。缺少 link 变换时会发出警告，对应刚体使用质心坐标系。解析碰撞支持步进，暂不支持接触力和力矩查询。
+
+## 控制与状态
+
+- 每个可动 URDF 关节对应一个控制量，按 `get_actuator_joint_names()` 排列。输入为连续、数值有限的 float32 CUDA 张量，形状为 `[num_envs, num_actuators]`。一次调用的所有子步使用同一条指令。
+- `enjade_control_mode="position"` 使用弧度或米，标量增益默认为 `enjade_kp=20`、`enjade_kd=1`。选择 `"effort"` 可关闭 PD，直接输入力矩或力。严格检查驱动器能力时需指定对应的 `actuator_mapping` 条件。
+- `qpos`、`qvel` 和 `ctrl` 是实时更新的只读视图。速度由 EnJade 用提交的关节位置差除以时间步长计算。布料的 `positions` 和 `velocities` 形状为 `[num_envs, vertices, 3]`。需要快照时请克隆张量。
+- 默认采用混合布局。EnJade 在求解内核中直接读取动作、写入连续的关节状态缓冲区，Torch 通过 DLPack 共享这些缓冲区。适配器仍会复制外部控制输入并聚合布料视图。调用返回前会同步，跨 Torch 流的顺序由调用方管理。更新 SDK 后请重新编译 EnJade 原生内核。旧版本可显式设置 `enjade_joint_io=False` 使用原来的逐环境传输路径。
+- 默认固定基座。设置 `enjade_fixed_base=False` 开启浮动基座。可用 `enjade_base_position` 和 `enjade_base_quaternion` 指定初始位置和 wxyz 单位四元数。浮动时，关节位置前增加根 link 的世界位置和 wxyz，关节速度前增加世界线速度和根坐标系角速度。浮动状态和 link 视图在 GPU 上重排，只有固定基座的关节状态可直接共享原生缓冲区。
+
+## 选择性重置与观测
+
+以下示例复用上面的导入。索引模式 `set_state_tensor` 接收唯一的 CUDA int64 环境编号及对应行。掩码模式使用全批次数据。两者均要求连续、有限的 CUDA float32 状态。选中环境的布料、控制和接触历史一并重置。未指定的随机化参数保留当前值，`reset_default([0])` 则恢复构造时的默认值。
+
+```python
+from unisim.dr.types import TensorResetRandomizationPayload
+
+backend = create_backend(
+    "enjade",
+    SceneCfg(model_file="tests/contract/fixtures/enjade_slider.urdf"),
+    num_envs=2,
+    sim_dt=1 / 240,
+    enjade_fixed_base=False,
+    enjade_base_position=(0, 0, 0.08),
+    enjade_planes={"floor": enjade.PlaneCfg()},
+)
+try:
+    state = backend.get_state_views()
+    links = backend.get_tracked_body_views(("base", "tip"))
+    contacts = backend.get_contact_wrench_views()
+    mask = torch.tensor([True, False], device="cuda")
+    payload = TensorResetRandomizationPayload(
+        gravity=torch.tensor([[0.0, 0.0, -8.0], [0.0, 0.0, -9.81]], device="cuda")
+    )
+    backend.set_state_tensor_mask(mask, state["qpos"].clone(), state["qvel"].clone(), payload)
+    backend.step_tensor(torch.zeros_like(state["ctrl"]), 40)
+    print(links.pos_w, contacts.wrench_w, contacts.count)
+finally:
+    backend.close()
+```
+
+重置时可指定重力、绝对刚体质量及位置模式下的 kp、kd 和增益列掩码。跟踪视图按 link 原点返回世界位姿和速度。固定连接的 link 可共享刚体 ID。接触按合并后的刚体统计，返回世界系合力、相对目标 link 原点的力矩、接触数和平均接触中点。首次查询可为每个刚体指定目标 ID，-1 表示忽略。
+
+读取刚体状态直接使用 EnJade 已提交的最大坐标。适配器只做质心与 link 原点之间的坐标转换和张量布局转换。以关节状态重置时，EnJade 复用轨迹驱动的关节变换生成刚体状态。接触力查询在 GPU 上用 CuTe DSL 聚合原生接触数据。升级后请重新编译 EnJade。
+
+构造后端、首次绑定视图、步进和重置可以在 Torch 的普通模式与 `torch.inference_mode()` 之间切换。首次调用 `get_contact_wrench_views(geom_body)` 会保存一份独立的映射。后续调用可省略参数或传入内容相同的整数数组。传入不同内容会报错，包括修改后再次传入原数组。修改调用方数组不会改变已经绑定的映射。
+
+## 限制
+
+每个环境支持一棵含可动关节的关节树。接触查询适用于未压缩网格与平面。旧路径 `enjade_joint_io=False` 仅支持固定基座步进和默认重置。加载器拒绝 mimic 和 transmission，不强制关节限位和力矩限幅。暂不支持 MJCF、任意布料状态写入、步间域随机化和外部 Torch 图捕获。

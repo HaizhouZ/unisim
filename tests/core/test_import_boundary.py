@@ -11,7 +11,7 @@ def test_import_does_not_pull_unilab_or_engine_modules():
         "import sys, unisim; "
         "blocked = [name for name in sys.modules if name == 'unilab' or "
         "name.startswith(('hydra', 'torch', 'gymnasium', 'mujoco', 'mjbatch', 'motrixsim', "
-        "'newton', 'warp', 'cupy', 'unitac', 'superdex'))]; "
+        "'enjade', 'newton', 'warp', 'cupy', 'unitac', 'superdex'))]; "
         "assert not blocked, blocked"
     )
     result = subprocess.run(
@@ -66,7 +66,7 @@ import importlib.abc
 import sys
 
 blocked = {'unilab', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp', 'cupy',
-           'newton', 'genesis', 'superdex', 'isaacgym', 'isaacsim', 'torch',
+           'enjade', 'newton', 'genesis', 'superdex', 'isaacgym', 'isaacsim', 'torch',
            'unitac', 'omni'}
 
 class NoSDKs(importlib.abc.MetaPathFinder):
@@ -100,7 +100,7 @@ import importlib.abc
 import sys
 
 blocked = {'unilab', 'viser', 'trimesh', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp',
-           'newton', 'genesis', 'superdex', 'isaacgym', 'isaacsim', 'torch', 'omni'}
+           'enjade', 'newton', 'genesis', 'superdex', 'isaacgym', 'isaacsim', 'torch', 'omni'}
 
 class NoOptionalRuntime(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -157,8 +157,8 @@ import sys
 # try the plugin package, so both fail as if they were not installed. Every
 # other optional runtime must not be looked up at all.
 absent = {'torch', 'uniraster'}
-blocked = {'unilab', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp', 'newton', 'genesis',
-           'superdex', 'isaacgym', 'isaacsim', 'uniray', 'viser', 'trimesh', 'omni'}
+blocked = {'unilab', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp', 'enjade', 'newton',
+           'genesis', 'superdex', 'isaacgym', 'isaacsim', 'uniray', 'viser', 'trimesh', 'omni'}
 
 class NoOptionalRuntime(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):

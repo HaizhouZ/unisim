@@ -113,6 +113,7 @@ _PERCEPTION_FEATURES = (
 #: ``SimBackend.get_perception_capabilities()`` is authoritative for a
 #: constructed backend and this table only says what the adapter implements.
 _PERCEPTION_SERVED: dict[str, tuple[str, ...]] = {
+    "enjade": ("body_pose", "body_pose.transfer"),
     "mujoco": _PERCEPTION_FEATURES,
     "mjwarp": _PERCEPTION_FEATURES,
     "motrix": (
@@ -204,6 +205,12 @@ _TENSOR_PLATFORM_BOUNDARIES: dict[str, _TensorPlatformBoundary] = {
         TensorDataPlane.HOST_BRIDGE,
         ("cpu", "cuda"),
     ),
+    "enjade": _TensorPlatformBoundary(
+        TensorExecution.DEVICE_RESIDENT,
+        TensorProcessTopology.IN_PROCESS,
+        TensorDataPlane.DIRECT,
+        ("cuda",),
+    ),
     "mjwarp": _TensorPlatformBoundary(
         TensorExecution.DEVICE_RESIDENT,
         TensorProcessTopology.IN_PROCESS,
@@ -250,6 +257,7 @@ _TENSOR_WORKER_REQUIREMENTS = {
     "drake": "In-process; no external Python worker",
     "mjwarp": "In-process; no external Python worker",
     "newton": "In-process; no external Python worker",
+    "enjade": "In-process; no external Python worker",
     "superdex": "In-process; no external Python worker",
     "genesis": "In-process; no external Python worker",
     "isaacgym": "Dedicated external Python 3.8 worker; host Python paths are not inherited",
@@ -273,14 +281,18 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         adapter=name,
         profile=profile,
         unisim_version=installed_version,
-        adapter_version=SOURCE_REVISION,
+        adapter_version="enjade-urdf-v2" if name == "enjade" else SOURCE_REVISION,
     )
     source_path = f"src/unisim/backend/{name}/backend.py"
     if name in {"isaacgym", "isaacsim"}:
         source_path = f"src/unisim/backend/{name}/worker.py"
     evidence = CapabilityEvidence(
         kind="source",
-        source=f"https://github.com/unilabsim/unisim/blob/{SOURCE_REVISION}/{source_path}",
+        source=(
+            source_path
+            if name == "enjade"
+            else f"https://github.com/unilabsim/unisim/blob/{SOURCE_REVISION}/{source_path}"
+        ),
         scope=scope,
     )
     values: dict[str, tuple[SupportLevel, str, tuple[CapabilityCondition, ...]]] = {}
@@ -1027,7 +1039,61 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
                 unsupported,
                 "Public SimBackend tensor lifecycle is not declared; fail closed.",
             )
-    if known_profile:
+    if known_profile and name == "enjade":
+        for feature in FEATURES:
+            if feature not in values or feature in tensor_features:
+                declare(feature, unsupported, "Outside the EnJade URDF profile")
+        for feature in (
+            "asset.urdf",
+            "entity.single_articulation",
+            "joint.hinge",
+            "joint.slide",
+            "collision.rigid",
+        ):
+            declare(feature, exact, "Single URDF without mimic or transmission")
+        for feature, fixed in (("root.fixed", "true"), ("root.free", "false")):
+            declare(
+                feature,
+                exact,
+                "URDF root selected at construction",
+                (CapabilityCondition("enjade_fixed_base", fixed),),
+            )
+        declare(
+            "actuator.motor",
+            exact,
+            "Explicit effort mode, no effort saturation",
+            (CapabilityCondition("actuator_mapping", "effort"),),
+        )
+        declare(
+            "actuator.position",
+            exact,
+            "Explicit position mode with scalar PD gains",
+            (CapabilityCondition("actuator_mapping", "position"),),
+        )
+        declare("tensor.execution", exact, "DEVICE_RESIDENT, in-process direct storage")
+        declare("tensor.state_views", exact, "Stable CUDA joint and control views")
+        declare("tensor.state_fields", exact, "qpos, qvel, ctrl")
+        declare("tensor.stepping", exact, "Captured EnJade device run")
+        declare("tensor.process_topology", exact, "in_process")
+        declare("tensor.data_plane", exact, "direct")
+        declare("tensor.stream_event_ownership", exact, "Synchronous Torch and EnJade boundary")
+        declare("tensor.torch_devices", exact, "CUDA")
+        for feature in (
+            "reset.state",
+            "tensor.selected_reset",
+            "tensor.selected_reset_publication",
+            "tensor.reset_randomization",
+            "tensor.device_reset_randomization",
+        ):
+            declare(feature, exact, "Hybrid CUDA joint buffers with in-place articulated resets")
+        declare("tensor.sensor_views", exact, "URDF link position, quaternion and twist")
+        declare(
+            "tensor.tracked_body_views", exact, "World link origins including merged fixed links"
+        )
+        declare(
+            "contact.query", exact, "World wrenches per rigid cluster for mesh and plane contacts"
+        )
+    elif known_profile:
         declare("asset.mjcf", exact, "MJCF entry point exists; importer-specific subsets apply.")
         declare("entity.single_articulation", exact, "One primary articulation is supported.")
         declare(

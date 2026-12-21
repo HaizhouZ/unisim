@@ -45,12 +45,14 @@ def create_backend(
     backend_type: str,
     scene: SceneCfg | None = None,
     num_envs: int = 1,
-    sim_dt: float = 0.01,
+    sim_dt: float | None = None,
     *,
     semantic_requirements: SemanticRequirements | None = None,
     **kwargs: Any,
 ) -> SimBackend:
     """Construct a backend, optionally requiring declared and materialized semantics.
+
+    An omitted sim_dt uses the adapter configuration or defaults to 0.01 seconds.
 
     Strict requirements are checked on the cold path only. Existing adapter
     audits remain authoritative when requirements are omitted. A failed
@@ -116,7 +118,7 @@ def _create_backend(
     backend_type: str,
     scene: SceneCfg | None,
     num_envs: int,
-    sim_dt: float,
+    sim_dt: float | None,
     **kwargs: Any,
 ) -> SimBackend:
     """Dispatch to the selected adapter without importing unrelated SDKs."""
@@ -138,8 +140,8 @@ def _create_backend(
             raise ValueError("tracked_body_names must contain non-empty body names")
         if len(set(tracked_body_names)) != len(tracked_body_names):
             raise ValueError(f"tracked_body_names must be unique: {tuple(tracked_body_names)}")
-    if tracked_body_names is not None and backend_type not in {"mujoco", "mjwarp"}:
-        raise TypeError("tracked_body_names is only supported by the mujoco and mjwarp backends")
+    if tracked_body_names is not None and backend_type not in {"mujoco", "mjwarp", "enjade"}:
+        raise TypeError("tracked_body_names requires mujoco, mjwarp or enjade")
     if tracked_body_names is not None and not body_state_required:
         raise ValueError("tracked_body_names requires body_state_required=True")
     refresh_pre_step_body_state = kwargs.pop("refresh_pre_step_body_state", None)
@@ -171,6 +173,9 @@ def _create_backend(
     if fixed_variant_plan is not None:
         fixed_variant_plan.validate(num_envs)
 
+    requested_dt = sim_dt
+    if sim_dt is None:
+        sim_dt = 0.01
     position_actuator_gains = kwargs.pop("position_actuator_gains", None)
     motrix_max_iterations = kwargs.pop("motrix_max_iterations", None)
     post_step_forward_sensor = kwargs.pop("post_step_forward_sensor", None)
@@ -317,12 +322,10 @@ def _create_backend(
             bench_nsteps=bench_nsteps,
         )
         return MotrixGpuBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
-    if backend_type == "drake":
-        from .backend.drake.backend import DrakeBackend
-
+    if backend_type in {"drake", "enjade"}:
         kwargs.pop("add_body_sensors", None)
         _warn_ignored_mujoco_options(
-            "drake",
+            backend_type,
             post_step_forward_sensor=post_step_forward_sensor,
             iterations=iterations,
             chunk_size=chunk_size,
@@ -330,6 +333,17 @@ def _create_backend(
             cpu_ids=cpu_ids,
             bench_nsteps=bench_nsteps,
         )
+    if backend_type == "enjade":
+        from .backend.enjade.backend import EnJadeBackend
+
+        if body_state_required:
+            kwargs["body_state_required"] = True
+        if tracked_body_names is not None:
+            kwargs["tracked_body_names"] = tracked_body_names
+        return EnJadeBackend(cast(SceneCfg, scene), num_envs, requested_dt, **kwargs)
+    if backend_type == "drake":
+        from .backend.drake.backend import DrakeBackend
+
         kwargs["drake_backend_mode"] = drake_backend_mode
         if drake_nthread is not None:
             kwargs["nthread"] = drake_nthread

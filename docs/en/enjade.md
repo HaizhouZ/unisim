@@ -1,0 +1,120 @@
+# EnJade CUDA backend
+
+[English](enjade.md) | [中文](../zh/enjade.md)
+
+## Install
+
+Use Linux with an NVIDIA GPU, CUDA Torch and a build of EnJade for the visible GPU architecture. The adapter targets EnJade 0.1.0 (artifact ABI 5) with batched joint I/O, masked resets and contact wrench kernels. Build the native artifacts from the same checkout as the Python package. Install EnJade with its robot dependencies following its build guide. Building requires Python 3.13, CUDA Toolkit 13+, Clang 22+, CMake and Ninja. The empty `enjade` extra identifies this externally built runtime. It installs neither the SDK nor Torch.
+
+From the UniSim checkout, with CUDA Torch installed in the active environment and the EnJade checkout alongside UniSim, run
+
+```bash
+python -m pip install -e '.[enjade]' '../enjade[robot]'
+python scripts/diagnostics/check_support.py --runtime enjade
+```
+
+## Run a batch
+
+The example uses the test arm, a floor and a free cloth. Omit both mappings for a robot alone. Use `CUDA_VISIBLE_DEVICES` to select the GPU before starting Python. EnJade uses logical device `cuda:0`.
+
+```python
+import enjade
+import torch
+from unisim import create_backend
+from unisim.scene import SceneCfg
+
+backend = create_backend(
+    "enjade",
+    SceneCfg(model_file="tests/contract/fixtures/enjade_arm.urdf"),
+    num_envs=2,
+    sim_dt=1 / 120,
+    enjade_sweeps=5,
+    enjade_solver_inner=10,
+    enjade_cloth={"sheet": enjade.ClothCfg(position=(0.3, 0, 0.15))},
+    enjade_planes={"floor": enjade.PlaneCfg()},
+)
+try:
+    state = backend.get_state_views()
+    sheet = backend.get_deformable_views("sheet")
+    ctrl = torch.tensor([[-0.3], [0.3]], dtype=torch.float32, device="cuda:0")
+    backend.step_tensor(ctrl, nsteps=4)
+    print(state["qpos"], sheet["positions"].shape)
+    backend.reset_default(mask=torch.tensor([True, False], device="cuda:0"))
+finally:
+    backend.close()
+```
+
+## Native EnJade inputs
+
+```python
+import enjade
+from unisim import create_backend
+
+scene = enjade.SceneCfg(robot=enjade.URDFCfg(
+    path="tests/contract/fixtures/enjade_slider.urdf",
+    fixed_base=False, self_collision=False, position=(0, 0, 0.6),
+))
+cfg = enjade.SimulationCfg(dt=1 / 240, sweeps=5)
+backend = create_backend("enjade", scene, num_envs=16, enjade_simulation_cfg=cfg)
+backend.close()
+
+model = scene.to_model()  # or enjade.Model.load("g1.npz")
+backend = create_backend("enjade", model, num_envs=16, enjade_simulation_cfg=cfg,
+                         enjade_kp=20, enjade_kd=1)
+backend.close()
+```
+
+The public factory annotates `scene` with UniSim’s `SceneCfg` only. Static checkers may flag native objects passed directly to the factory. Use `unisim.EnJadeBackend(model, num_envs=16, enjade_simulation_cfg=cfg)` for native type hints.
+
+Pass either native object in the same slot as UniSim’s `SceneCfg`. Set the base pose, cloth and planes on the native input. The adapter rejects duplicate scene options or a conflicting `enjade_fixed_base`. Explicit `sim_dt`, `enjade_sweeps` and `enjade_solver_inner` override the supplied simulation settings without changing the caller’s configuration. Without a simulation configuration, the default time step is 0.01 s.
+
+A compiled model retains collision exclusions and per-joint position gains, including zeros, unless you override the gains. It has no source path. Use one named articulation in metres with revolute or prismatic joints, 6D rigid bodies and no MPM particles. Missing link transforms trigger a warning and affected bodies use their COM frames. Analytic collisions support stepping but lack contact wrench queries.
+
+## Control and state
+
+- Each moving URDF joint supplies one control in `get_actuator_joint_names()` order. Pass contiguous finite float32 CUDA controls shaped `[num_envs, num_actuators]`. One command is held across all substeps.
+- `enjade_control_mode="position"` uses radians or metres and scalar gains `enjade_kp=20`, `enjade_kd=1`. Choose `"effort"` for torque or force with PD disabled. Strict actuator requirements use the matching `actuator_mapping` condition.
+- Treat `qpos`, `qvel` and `ctrl` as read-only live views. Velocity is EnJade's committed coordinate difference divided by the step size. Cloth `positions` and `velocities` have shape `[num_envs, vertices, 3]`. Clone views to keep snapshots.
+- By default, EnJade reads actions and publishes contiguous joint buffers directly in its solver kernels. Torch shares these buffers via DLPack. The adapter still copies incoming controls and gathers cloth views. Calls synchronize before returning. The caller orders work across Torch streams. Rebuild EnJade’s native kernels after updating the SDK. Set `enjade_joint_io=False` to use the previous per-world transfers with an older build.
+- The default root is fixed. Set `enjade_fixed_base=False` for a floating root. Set the initial pose with `enjade_base_position` and `enjade_base_quaternion` (unit wxyz). Floating qpos starts with world root link xyz and wxyz. Floating qvel starts with world linear velocity and root-local angular velocity. Floating states and link views are packed on the GPU. Fixed-base joint states directly share native buffers.
+
+## Selected resets and observations
+
+Reuse the imports above. Pass unique CUDA int64 indices and corresponding rows to `set_state_tensor`, or full batches to the mask API. Both require contiguous finite CUDA float32 states. Selected cloth, controls and contact history reset too. Omitted randomization terms keep their current values. Use `reset_default([0])` to restore construction defaults.
+
+```python
+from unisim.dr.types import TensorResetRandomizationPayload
+
+backend = create_backend(
+    "enjade",
+    SceneCfg(model_file="tests/contract/fixtures/enjade_slider.urdf"),
+    num_envs=2,
+    sim_dt=1 / 240,
+    enjade_fixed_base=False,
+    enjade_base_position=(0, 0, 0.08),
+    enjade_planes={"floor": enjade.PlaneCfg()},
+)
+try:
+    state = backend.get_state_views()
+    links = backend.get_tracked_body_views(("base", "tip"))
+    contacts = backend.get_contact_wrench_views()
+    mask = torch.tensor([True, False], device="cuda")
+    payload = TensorResetRandomizationPayload(
+        gravity=torch.tensor([[0.0, 0.0, -8.0], [0.0, 0.0, -9.81]], device="cuda")
+    )
+    backend.set_state_tensor_mask(mask, state["qpos"].clone(), state["qvel"].clone(), payload)
+    backend.step_tensor(torch.zeros_like(state["ctrl"]), 40)
+    print(links.pos_w, contacts.wrench_w, contacts.count)
+finally:
+    backend.close()
+```
+
+Reset terms include gravity, absolute body mass and, in position mode, kp and kd with optional gain column masks. Tracked poses and velocities use world coordinates at each link origin. Fixed links can share a body ID. Contact results aggregate each merged rigid body and report world force, torque about the destination link origin, count and mean contact midpoint. The first query may assign one destination ID per body, with -1 for exclusion.
+
+Body views use the committed maximal coordinates directly. The adapter converts between COM and link frames and packs tensors. For joint resets EnJade shares the trajectory driver’s joint transforms to populate rigid state. Contact queries use CuTe DSL to reduce native contact slots on the GPU. Rebuild EnJade after upgrading.
+
+Construction, first binding, stepping and resets can alternate between normal Torch execution and `torch.inference_mode()`. The first `get_contact_wrench_views(geom_body)` call stores an independent assignment. Later calls may omit it or pass equal integer IDs. Different values raise an error, including when the original array was edited in place. Editing the caller's array leaves the bound mapping unchanged.
+
+## Limits
+
+One articulation with moving joints per world. Contact queries cover uncompressed meshes and planes. Legacy `enjade_joint_io=False` supports fixed-base stepping and default resets only. The loader rejects mimic joints and transmissions. Joint limits and effort saturation are not enforced. MJCF, arbitrary cloth writes, interval randomization and external Torch graph capture are unsupported.
