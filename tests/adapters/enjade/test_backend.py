@@ -289,6 +289,10 @@ def floating(arm, cuda):
 
 def test_named_joint_layout_and_packed_reset(floating, cuda):
     b, t = floating, cuda
+    plan = b.resolve_play_render_plan(play_render_mode="auto", play_steps=50, output_video=None)
+    assert plan.mode == "none" and plan.headless and plan.num_steps == 50
+    with pytest.raises(NotImplementedError, match="headless"):
+        b.resolve_play_render_plan(play_render_mode="record", play_steps=50, output_video=None)
     names = ("slide",)
     np.testing.assert_array_equal(b.get_joint_dof_pos_indices(names), [0])
     np.testing.assert_array_equal(b.get_joint_dof_vel_indices(names), [0])
@@ -497,15 +501,27 @@ def test_cloth_contact_and_revolute_fk(arm, cuda):
         SceneCfg(model_file=arm),
         sim_dt=1 / 120,
         enjade_cloth={"sheet": sdk.ClothCfg(position=(0.1, 0, 0.89))},
+        enjade_sensors={
+            "sheet_state": {"kind": "deformable", "object": "sheet"},
+            "edge": {"kind": "vertex_position", "object": "sheet", "vertex": 2},
+        },
         enjade_kp=500.0,
         enjade_kd=6.0,
     )
     try:
         view = b.get_contact_wrench_views()
         cloth = b.get_deformable_views("sheet")["positions"]
+        sheet = b.get_sensor_view("sheet_state")
+        edge = b.get_sensor_view("edge")
+        assert edge.data_ptr() == cloth[:, 2].data_ptr()
         initial = cloth.clone()
         assert not view.count.any()
         b.step_tensor(t.zeros((1, 1), device="cuda"), 14)
+        velocity = b.get_deformable_views("sheet")["velocities"]
+        t.testing.assert_close(sheet[:, :3], cloth.mean(1))
+        t.testing.assert_close(sheet[:, 3:6], velocity.mean(1))
+        t.testing.assert_close(sheet[:, 6:9], cloth.amin(1))
+        t.testing.assert_close(sheet[:, 9:], cloth.amax(1))
         raw = b._sim.world.contact_snapshot(device="cuda", forces_only=True)
         rec = b._sim.world.contact_snapshot(forces_only=True)
         live = {k: t.from_dlpack(raw[k]) for k in ("control", "rows", "keys", "lam")}
@@ -530,6 +546,7 @@ def test_cloth_contact_and_revolute_fk(arm, cuda):
         )
         np.testing.assert_allclose(link.ang_vel_w[0, 0].cpu(), [0.0, 1.0, 0.0], atol=1e-6)
         assert t.equal(initial, cloth) and not view.count.any()
+        t.testing.assert_close(sheet[:, :3], initial.mean(1))
     finally:
         b.close()
 

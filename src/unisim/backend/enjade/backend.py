@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,7 @@ import numpy as np
 
 from unisim.backend.base import (
     ContactWrenchViews,
+    PlayRenderPlan,
     PreStepControlFn,
     PublicStateWidths,
     RootStateLayout,
@@ -21,6 +23,7 @@ from unisim.backend.base import (
     TensorExecution,
     TensorLifecycleCapabilities,
     TrackedBodyStateViews,
+    normalize_play_render_mode,
 )
 from unisim.capabilities.declarations import CapabilityReport, SupportLevel
 from unisim.capabilities.inspection import (
@@ -254,6 +257,20 @@ class EnJadeBackend(SimBackend):
     def _check_open(self) -> None:
         if self._closed:
             raise BackendError("EnJade backend is closed")
+
+    def resolve_play_render_plan(
+        self,
+        *,
+        play_render_mode: str | None,
+        play_steps: int | None,
+        output_video: str | PathLike[str] | None,
+    ) -> PlayRenderPlan:
+        """Allow clients to run headless policy evaluation without a renderer."""
+        if normalize_play_render_mode(play_render_mode) not in {"none", "auto"}:
+            raise NotImplementedError("EnJade supports headless evaluation only")
+        return PlayRenderPlan(
+            mode="none", headless=True, record_video=False, num_steps=play_steps, output_video=None
+        )
 
     def close(self) -> None:
         if not self._closed:
@@ -534,7 +551,7 @@ class EnJadeBackend(SimBackend):
         return {k: views[k] for k in selected}
 
     def get_deformable_views(self, name: str) -> Mapping[str, Any]:
-        """Return live CUDA positions and velocities of a named cloth."""
+        """Return live CUDA positions and velocities of a named cloth or solid."""
         self._check_open()
         return dict(self._io.cloth[name])
 

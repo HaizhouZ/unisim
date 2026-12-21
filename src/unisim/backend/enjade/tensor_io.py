@@ -64,8 +64,12 @@ class TensorIO:
             raise RuntimeError("Incompatible EnJade public joint buffers")
         self.cloth = {}
         self.shells = []
-        for name in sim.worlds[0].model.shell_names:
-            section = sim.worlds[0].model.vertex_slice(name)
+        model = sim.worlds[0].model
+        sections = {name: model.vertex_slice(name) for name in model.shell_names}
+        if not sections and len(model.data.tet_indices):
+            # A native solid model has a single unnamed deformable vertex block.
+            sections[model.name] = slice(0, model.soft_vertex_count)
+        for name, section in sections.items():
             sources = [
                 (
                     torch.from_dlpack(w.position_data)[section],

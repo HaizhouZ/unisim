@@ -15,6 +15,8 @@ python scripts/diagnostics/check_support.py --runtime enjade
 
 ## Run a batch
 
+The adapter supports headless rollouts. Playback modes `auto` and `none` resolve to a no-render plan so a client can evaluate a policy directly. Interactive rendering and video recording are unavailable.
+
 The example uses the test arm, a floor and a free cloth. Omit both mappings for a robot alone. Use `CUDA_VISIBLE_DEVICES` to select the GPU before starting Python. EnJade uses logical device `cuda:0`.
 
 ```python
@@ -119,7 +121,7 @@ Construction, first binding, stepping and resets can alternate between normal To
 
 ## Named sensors and packed resets
 
-With joint I/O enabled, pass `enjade_sensors` to `create_backend`. Each name maps to a `link`, a `kind` and the options for that kind. The `track_` prefix is reserved for built-in link views.
+With joint I/O enabled, pass `enjade_sensors` to `create_backend`. Each name maps to a `kind`, a rigid `link` or deformable `object` and the options for that kind. The `track_` prefix is reserved for built-in link views.
 
 | Kind | Output and options |
 | --- | --- |
@@ -127,6 +129,8 @@ With joint I/O enabled, pass `enjade_sensors` to `create_backend`. Each name map
 | `gyro`, `upvector` | Local angular velocity in rad/s with optional per-axis `cutoff`, or local +Z in world coordinates. |
 | `velocimeter` | Local velocity in m/s at a link-local `offset`, including rotation about the link origin. |
 | `plane_contact` | A scalar flag from the native active slot of a sphere on a fully analytic body. Set the zero-based `primitive` index on the body and optional `plane` index (default 0). |
+| `deformable` | Four world-space xyz triples in metres and metres per second. Returns mean vertex position, mean velocity, coordinate minima and maxima. Use the cloth name or the model name for the single tetrahedral block of a solid without named shells. |
+| `vertex_position` | Live xyz view of a zero-based `vertex` within the same `object`. |
 
 For example, `enjade_sensors={"imu": {"kind": "gyro", "link": "base"}}` binds a gyroscope. Read `backend.get_sensor_view("imu")` for a live CUDA tensor. `bind_sensor_data` provides explicit host snapshots. Plane flags do not provide contact forces.
 

@@ -15,6 +15,7 @@ class Sensors:
 
     def __init__(self, art: Any, specs: Mapping[str, Mapping[str, Any]]) -> None:
         self.views: dict[str, Any] = {}
+        self._deformables: list[tuple[Any, Any, Any]] = []
         self._links: list[tuple[str, int, Any, float | None, Any]] = []
         slots: list[tuple[int, int]] = []
         names: list[str] = []
@@ -23,7 +24,24 @@ class Sensors:
         for name, spec in specs.items():
             if not name or name.startswith("track_"):
                 raise ValueError(f"Invalid or reserved EnJade sensor name {name!r}")
-            kind, link = spec["kind"], spec["link"]
+            kind = spec["kind"]
+            if kind == "vertex_position":
+                if set(spec) != {"kind", "object", "vertex"} or spec["object"] not in art.io.cloth:
+                    raise ValueError(f"{name} requires a named object and a vertex")
+                vertices = art.io.cloth[spec["object"]]["positions"]
+                vertex = spec["vertex"]
+                if type(vertex) is not int or not 0 <= vertex < vertices.shape[1]:
+                    raise ValueError(f"{name} vertex index is out of range")
+                self.views[name] = vertices[:, vertex]
+                continue
+            if kind == "deformable":
+                if set(spec) != {"kind", "object"} or spec["object"] not in art.io.cloth:
+                    raise ValueError(f"{name} requires a named cloth or solid")
+                data = art.io.cloth[spec["object"]]
+                out = self.views[name] = art.empty(art.n, 12)
+                self._deformables.append((data["positions"], data["velocities"], out))
+                continue
+            link = spec["link"]
             index = art.links.index(link)
             allowed = {"kind", "link"}
             if kind == "plane_contact":
@@ -83,6 +101,11 @@ class Sensors:
 
     def publish(self, art: Any) -> None:
         """Record once alongside the existing maximal-coordinate body readout."""
+        for positions, velocities, out in self._deformables:
+            out[:, :3].copy_(positions.mean(dim=1))
+            out[:, 3:6].copy_(velocities.mean(dim=1))
+            out[:, 6:9].copy_(positions.amin(dim=1))
+            out[:, 9:].copy_(positions.amax(dim=1))
         for kind, i, offset, cutoff, out in self._links:
             q = art.quat[:, i]
             if kind == "gyro":

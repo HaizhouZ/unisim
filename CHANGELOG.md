@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- EnJade exposes cloth and tetrahedral vertex observations, mean velocity and spatial bounds on CUDA. Its playback plan supports headless policy evaluation.
+
 - EnJade loads native `.npz` scenes, resolves joint and floating state columns, and supports packed resets and named link and plane-contact tensor sensors.
 
 - EnJade accepts native `enjade.SceneCfg`, compiled `enjade.Model` and optional `enjade_simulation_cfg` in `create_backend`.

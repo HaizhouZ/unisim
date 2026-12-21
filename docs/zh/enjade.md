@@ -15,6 +15,8 @@ python scripts/diagnostics/check_support.py --runtime enjade
 
 ## 运行批量仿真
 
+适配器支持无渲染运行。`auto` 和 `none` 回放模式均返回不渲染的执行计划，调用方可以直接评估策略。目前不支持交互渲染和视频录制。
+
 示例包含测试机械臂、地面和一块自由布料。省略两个映射即可只仿真机器人。启动 Python 前可用 `CUDA_VISIBLE_DEVICES` 选择显卡。EnJade 使用逻辑设备 `cuda:0`。
 
 ```python
@@ -119,7 +121,7 @@ finally:
 
 ## 具名传感器与批量重置
 
-启用关节缓冲区时，可向 `create_backend` 传入 `enjade_sensors`。每个名称对应 `link`、`kind` 和该类型的选项。`track_` 前缀保留给内置连杆视图。
+启用关节缓冲区时，可向 `create_backend` 传入 `enjade_sensors`。每个名称对应 `kind`、刚体连杆 `link` 或变形体 `object` 及该类型的选项。`track_` 前缀保留给内置连杆视图。
 
 | 类型 | 输出与选项 |
 | --- | --- |
@@ -127,6 +129,8 @@ finally:
 | `gyro`、`upvector` | 局部角速度（rad/s），可用 `cutoff` 对各分量限幅，或局部 +Z 轴的世界方向。 |
 | `velocimeter` | 连杆局部偏移 `offset` 处的局部速度（m/s），包含绕连杆原点旋转产生的速度。 |
 | `plane_contact` | 纯解析刚体上球体的原生平面接触标记。指定刚体内从零开始的 `primitive` 索引，可选 `plane` 索引，默认为 0。 |
+| `deformable` | 按顺序返回世界系下的顶点平均位置、平均速度、各轴最小值和最大值，共四组 xyz，单位为米和米每秒。用布料名选择布料，无具名壳体的四面体模型用模型名称选择整个变形体。 |
+| `vertex_position` | 读取同一 `object` 内从零开始的 `vertex` 对应的实时 xyz 视图。 |
 
 例如，`enjade_sensors={"imu": {"kind": "gyro", "link": "base"}}` 绑定一个陀螺仪。调用 `backend.get_sensor_view("imu")` 获取实时 CUDA 张量，调用 `bind_sensor_data` 显式读取主机快照。平面接触标记不提供接触力。
 
