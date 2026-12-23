@@ -53,7 +53,7 @@ class _Worker:
         import torch
         from isaacsim.core.cloner import GridCloner
         from omni.physx.scripts import deformableUtils
-        from pxr import UsdGeom, UsdShade, Vt
+        from pxr import Usd, UsdGeom, UsdShade, Vt
 
         carb.settings.get_settings().set_bool("/persistent/physics/enableDeformableBeta", True)
         self.torch = torch
@@ -104,13 +104,14 @@ class _Worker:
                 material_prim.GetAttribute("omniphysics:surfaceBendStiffness").Set(bending)
             for row in range(count):
                 path = f"/World/envs/env_{row}/mesh_{column}"
-                points = Vt.Vec3fArray.FromNumpy(mesh["vertices"] + self.origins[row])
+                world_vertices = mesh["vertices"] + self.origins[row]
+                points = Vt.Vec3fArray.FromNumpy(world_vertices)
                 if volume:
                     native = UsdGeom.TetMesh.Define(stage, path)
                     native.GetPointsAttr().Set(points)
                     native.GetTetVertexIndicesAttr().Set(Vt.Vec4iArray.FromNumpy(elements))
                     native.GetSurfaceFaceVertexIndicesAttr().Set(
-                        UsdGeom.TetMesh.ComputeSurfaceFaces(native)
+                        UsdGeom.TetMesh.ComputeSurfaceFaces(native, Usd.TimeCode.Default())
                     )
                     ok = deformableUtils.set_physics_volume_deformable_body(stage, native.GetPath())
                 else:
@@ -123,6 +124,16 @@ class _Worker:
                     )
                 if not ok:
                     raise RuntimeError(f"failed to author deformable body {path}")
+                native.GetExtentAttr().Set(
+                    Vt.Vec3fArray.FromNumpy(
+                        np.stack(
+                            (
+                                world_vertices.min(axis=0),
+                                world_vertices.max(axis=0),
+                            )
+                        )
+                    )
+                )
                 UsdShade.MaterialBindingAPI.Apply(native.GetPrim()).Bind(
                     material, UsdShade.Tokens.weakerThanDescendants, "physics"
                 )

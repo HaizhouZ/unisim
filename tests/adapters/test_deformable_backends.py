@@ -31,7 +31,7 @@ def native_backend(request, tmp_path):
     elif name == "isaacsim":
         if not isaacsim_runtime_available():
             pytest.skip("Isaac Sim 5.1 external worker is unavailable")
-        options = {}
+        options = {"worker_timeout_s": 900.0}
     else:
         if importlib.util.find_spec("uipc") is None:
             pytest.skip("libuipc CUDA Python package is unavailable")
