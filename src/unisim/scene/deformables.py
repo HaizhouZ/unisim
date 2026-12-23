@@ -29,7 +29,7 @@ class DeformableMesh:
 
     Vertices are local environment coordinates in metres. Elements are oriented
     triangles (shell) or positively oriented tetrahedra (volume). Density is in
-    kg/m³, Young's modulus in Pa, and shell thickness in metres.
+    kg/m³, Young's modulus in Pa, and full shell thickness in metres.
     """
 
     name: str

@@ -54,6 +54,12 @@ def test_native_deformable_lifecycle(native_backend):
     )
     scene = DeformableSceneCfg((solid, shell))
     with create_deformable_backend(engine, scene, 2, 0.01, **options) as backend:
+        if engine == "libuipc":
+            from uipc import builtin, view
+
+            native_shell = backend._build_mesh(shell)
+            radius = view(native_shell.vertices().find(builtin.thickness))
+            np.testing.assert_allclose(radius, shell.thickness / 2)
         assert_deformable_backend_conformance(backend)
         backend.reset()
         backend.step(2)

@@ -79,13 +79,16 @@ class LibuipcDeformableBackend(DeformableBackend):
                 mesh.density,
             )
         else:
+            assert mesh.thickness is not None
             native = geo.trimesh(vertices, mesh.elements)
             geo.label_surface(native)
             material.NeoHookeanShell().apply_to(
                 native,
                 material.ElasticModuli2D.youngs_poisson(mesh.youngs_modulus, mesh.poisson_ratio),
                 mesh.density,
-                mesh.thickness,
+                # libuipc defines the one-sided collision radius, whereas the
+                # portable descriptor uses full material thickness.
+                mesh.thickness / 2,
             )
             material.DiscreteShellBending().apply_to(
                 native, mesh.youngs_modulus, mesh.poisson_ratio

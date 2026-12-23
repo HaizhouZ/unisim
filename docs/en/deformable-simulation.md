@@ -25,7 +25,7 @@ with create_deformable_backend("newton", scene, num_envs=2, sim_dt=0.01, device=
     sim.reset([1])
 ```
 
-Each mesh declares immutable vertices in metres, integer triangle or tetrahedron connectivity, Young's modulus in pascals, Poisson's ratio in `[0, 0.5)`, and mass density in kg/m³. Triangle shells additionally require `thickness` in metres. All tetrahedra must have positive signed volume. The declared vertex ordering is the public nodal ordering. Gravity acts along the Z axis, and the optional ground plane is at Z=0.
+Each mesh declares immutable vertices in metres, integer triangle or tetrahedron connectivity, Young's modulus in pascals, Poisson's ratio in `[0, 0.5)`, and mass density in kg/m³. Triangle shells additionally require full material `thickness` in metres. All tetrahedra must have positive signed volume. The declared vertex ordering is the public nodal ordering. Gravity acts along the Z axis, and the optional ground plane is at Z=0.
 
 `get_deformable_state(name)` returns independent, float32 NumPy positions and velocities, both shaped `(num_envs, num_vertices, 3)`. State is measured in environment-local world coordinates (metres and metres/second). There are no clone offsets in the public state.
 
