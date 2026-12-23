@@ -51,8 +51,9 @@ class _Worker:
         import isaaclab.sim as sim_utils
         import omni.physics.tensors as tensors
         import torch
+        from isaacsim.core.cloner import GridCloner
         from omni.physx.scripts import deformableUtils
-        from pxr import Usd, UsdGeom, UsdPhysics, UsdShade, Vt
+        from pxr import UsdGeom, UsdShade, Vt
 
         carb.settings.get_settings().set_bool("/persistent/physics/enableDeformableBeta", True)
         self.torch = torch
@@ -81,16 +82,9 @@ class _Worker:
         width = math.ceil(math.sqrt(count))
         self.origins[:, 0, 0] = (np.arange(count) % width) * spacing
         self.origins[:, 0, 1] = (np.arange(count) // width) * spacing
-        group_paths = []
-        for row in range(count):
-            env = f"/World/envs/env_{row}"
+        env_paths = [f"/World/envs/env_{row}" for row in range(count)]
+        for env in env_paths:
             UsdGeom.Xform.Define(stage, env)
-            group_paths.append(f"/World/groups/env_{row}")
-        for row, group_path in enumerate(group_paths):
-            group = UsdPhysics.CollisionGroup.Define(stage, group_path)
-            collection = Usd.CollectionAPI.Apply(group.GetPrim(), UsdPhysics.Tokens.colliders)
-            collection.CreateIncludesRel().SetTargets([f"/World/envs/env_{row}"])
-            group.CreateFilteredGroupsRel().SetTargets([p for p in group_paths if p != group_path])
         for column, mesh in enumerate(meshes):
             elements = mesh["elements"]
             volume = elements.shape[1] == 4
@@ -132,6 +126,14 @@ class _Worker:
                 UsdShade.MaterialBindingAPI.Apply(native.GetPrim()).Bind(
                     material, UsdShade.Tokens.weakerThanDescendants, "physics"
                 )
+        if count > 1:
+            cloner = GridCloner(spacing=spacing, stage=stage)
+            cloner.filter_collisions(
+                self.sim.cfg.physics_prim_path,
+                "/World/collisions",
+                env_paths,
+                global_paths=["/World/ground"] if payload["ground"] else [],
+            )
         self.sim.reset()
         self.sim_view = tensors.create_simulation_view("torch")
         offset = 0

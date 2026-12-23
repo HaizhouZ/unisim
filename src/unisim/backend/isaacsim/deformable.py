@@ -23,7 +23,7 @@ from unisim.backend.subprocess_ipc.backend import (
 )
 from unisim.scene.deformables import DeformableSceneCfg, _positive
 
-from .dependencies import build_worker_env, resolve_isaacsim_runtime
+from .dependencies import IsaacSimDependencyError, build_worker_env, resolve_isaacsim_runtime
 
 
 class IsaacSimDeformableBackend(DeformableBackend):
@@ -123,10 +123,17 @@ class IsaacSimDeformableBackend(DeformableBackend):
                 f"Isaac Sim deformable worker failed to answer {cmd}: {exc}\n{stderr}"
             ) from exc
         if response["cmd"] == protocol.CMD_ERROR:
-            raise SubprocessWorkerError(
-                protocol.format_worker_error(response["payload"], "Isaac Sim deformable"),
-                worker_traceback=response["payload"].get("traceback"),
-            )
+            error = response["payload"]
+            message = protocol.format_worker_error(error, "Isaac Sim deformable")
+            if cmd == protocol.CMD_INIT and error.get("type") in {
+                "ImportError",
+                "ModuleNotFoundError",
+            }:
+                raise IsaacSimDependencyError(
+                    f"{message}\nInstall Isaac Sim 5.1 and IsaacLab "
+                    "in the dedicated worker environment."
+                )
+            raise SubprocessWorkerError(message, worker_traceback=error.get("traceback"))
         if response["cmd"] != protocol.CMD_READY:
             raise SubprocessWorkerError(f"unexpected Isaac Sim reply to {cmd}: {response['cmd']}")
 
