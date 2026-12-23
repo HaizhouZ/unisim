@@ -13,23 +13,18 @@ import numpy as np
 from unisim.backend.deformable import DeformableBackend, DeformableState
 from unisim.backend.subprocess_ipc.cuda_ipc import CudaIpcError, get_device_identity
 from unisim.errors import OptionalDependencyError
-from unisim.scene.deformables import DeformableSceneCfg
+from unisim.scene.deformables import DeformableMesh, DeformableSceneCfg
 
 
 @dataclass
-class _World:
-    engine: Any
-    world: Any
-    scene: Any
-    accessor: Any
+class _StateBinding:
     geometry: Any
-    positions: Any
-    velocities: Any
-    slices: dict[str, slice]
+    positions: np.ndarray
+    velocities: np.ndarray
 
 
 class LibuipcDeformableBackend(DeformableBackend):
-    """Independent CUDA worlds with explicit finite-element host state access."""
+    """One CUDA world with collision-isolated native subscenes."""
 
     backend_type = "libuipc"
 
@@ -67,115 +62,143 @@ class LibuipcDeformableBackend(DeformableBackend):
         parent = Path(workspace or Path.home() / ".cache" / "unisim" / "libuipc")
         parent.mkdir(parents=True, exist_ok=True)
         self._workspace = TemporaryDirectory(prefix="worlds-", dir=parent)
-        self._worlds: list[_World] = []
+        self._engine: Any = None
+        self._world: Any = None
+        self._native_scene: Any = None
+        self._accessor: Any = None
+        self._all_state: _StateBinding | None = None
+        self._patches: dict[str, list[_StateBinding]] = {}
+        self._indices: dict[str, np.ndarray] = {}
         try:
-            for row in range(num_envs):
-                self._worlds.append(self._create_world(row, device_id))
+            self._create_world(device_id)
         except BaseException:
             self.close()
             raise
 
-    def _create_world(self, row: int, device_id: int) -> _World:
-        sdk = self._uipc
-        geo = sdk.geometry
-        material = sdk.constitution
-        config = sdk.Scene.default_config()
-        config["dt"] = self.sim_dt
-        config["gravity"] = [[0.0], [0.0], [self.scene.gravity]]
-        native_scene = sdk.Scene(config)
-        slots = {}
-        for mesh in self.scene.meshes:
-            vertices = mesh.vertices.astype(np.float64)
-            if mesh.is_volume:
-                native = geo.tetmesh(vertices, mesh.elements)
-                geo.label_surface(native)
-                geo.label_triangle_orient(native)
-                material.StableNeoHookean().apply_to(
-                    native,
-                    material.ElasticModuli.youngs_poisson(mesh.youngs_modulus, mesh.poisson_ratio),
-                    mesh.density,
-                )
-            else:
-                native = geo.trimesh(vertices, mesh.elements)
-                geo.label_surface(native)
-                material.NeoHookeanShell().apply_to(
-                    native,
-                    material.ElasticModuli2D.youngs_poisson(
-                        mesh.youngs_modulus, mesh.poisson_ratio
-                    ),
-                    mesh.density,
-                    mesh.thickness,
-                )
-                material.DiscreteShellBending().apply_to(
-                    native, mesh.youngs_modulus, mesh.poisson_ratio
-                )
-            slots[mesh.name], _ = (
-                native_scene.objects().create(mesh.name).geometries().create(native)
+    def _build_mesh(self, mesh: DeformableMesh) -> Any:
+        geo = self._uipc.geometry
+        material = self._uipc.constitution
+        vertices = mesh.vertices.astype(np.float64)
+        if mesh.is_volume:
+            native = geo.tetmesh(vertices, mesh.elements)
+            geo.label_surface(native)
+            geo.label_triangle_orient(native)
+            material.StableNeoHookean().apply_to(
+                native,
+                material.ElasticModuli.youngs_poisson(mesh.youngs_modulus, mesh.poisson_ratio),
+                mesh.density,
             )
-        if self.scene.ground:
-            floor = geo.ground(0.0, np.array([0.0, 0.0, 1.0]))
-            native_scene.objects().create("__ground").geometries().create(floor)
-        engine_cfg = sdk.Engine.default_config()
-        engine_cfg["gpu"]["device"] = device_id
-        engine_cfg["extras"]["gui"]["enable"] = False
-        engine = sdk.Engine("cuda", str(Path(self._workspace.name) / str(row)), engine_cfg)
-        world = sdk.World(engine)
-        world.init(native_scene)
-        if not world.is_valid():
-            raise RuntimeError("libuipc failed to initialize a deformable world")
-        accessor = world.features().find(self._feature_type)
-        if accessor is None:
-            raise RuntimeError("libuipc did not expose finite-element nodal state access")
-        state = accessor.create_geometry()
+        else:
+            native = geo.trimesh(vertices, mesh.elements)
+            geo.label_surface(native)
+            material.NeoHookeanShell().apply_to(
+                native,
+                material.ElasticModuli2D.youngs_poisson(mesh.youngs_modulus, mesh.poisson_ratio),
+                mesh.density,
+                mesh.thickness,
+            )
+            material.DiscreteShellBending().apply_to(
+                native, mesh.youngs_modulus, mesh.poisson_ratio
+            )
+        return native
+
+    def _bind_state(self, offset: int, count: int) -> _StateBinding:
+        sdk = self._uipc
+        state = self._accessor.create_geometry(offset, count)
         attrs = state.vertices()
         positions = attrs.create(sdk.builtin.position, np.zeros(3, dtype=np.float64))
         velocities = attrs.create(sdk.builtin.velocity, np.zeros(3, dtype=np.float64))
-        accessor.copy_to(state)
-        slices = {}
+        return _StateBinding(
+            state, sdk.view(positions).reshape(-1, 3), sdk.view(velocities).reshape(-1, 3)
+        )
+
+    def _create_world(self, device_id: int) -> None:
+        sdk = self._uipc
+        config = sdk.Scene.default_config()
+        config["dt"] = self.sim_dt
+        config["gravity"] = [[0.0], [0.0], [self.scene.gravity]]
+        self._native_scene = sdk.Scene(config)
+        subscenes = self._native_scene.subscene_tabular()
+        shared = subscenes.default_element()
+        slots: dict[str, list[Any]] = {mesh.name: [] for mesh in self.scene.meshes}
+        templates = {mesh.name: self._build_mesh(mesh) for mesh in self.scene.meshes}
+        for row in range(self.num_envs):
+            group = subscenes.create(f"env_{row}")
+            if self.scene.ground:
+                subscenes.insert(shared, group, True)
+            # Distinct subscene IDs disable cross-environment collision even
+            # when objects have identical coordinates in different environments.
+            for mesh in self.scene.meshes:
+                native = templates[mesh.name].copy()
+                group.apply_to(native)
+                obj = self._native_scene.objects().create(f"env_{row}/{mesh.name}")
+                slot, _ = obj.geometries().create(native)
+                slots[mesh.name].append(slot)
+        if self.scene.ground:
+            floor = sdk.geometry.ground(0.0, np.array([0.0, 0.0, 1.0]))
+            self._native_scene.objects().create("__ground").geometries().create(floor)
+        engine_cfg = sdk.Engine.default_config()
+        engine_cfg["gpu"]["device"] = device_id
+        engine_cfg["extras"]["gui"]["enable"] = False
+        self._engine = sdk.Engine("cuda", self._workspace.name, engine_cfg)
+        self._world = sdk.World(self._engine)
+        self._world.init(self._native_scene)
+        if not self._world.is_valid():
+            raise RuntimeError("libuipc failed to initialize a deformable world")
+        self._accessor = self._world.features().find(self._feature_type)
+        if self._accessor is None:
+            raise RuntimeError("libuipc did not expose finite-element nodal state access")
+        vertex_count = sum(len(mesh.vertices) for mesh in self.scene.meshes) * self.num_envs
+        if self._accessor.vertex_count() != vertex_count:
+            raise RuntimeError("libuipc changed the total deformable vertex count")
+        self._all_state = self._bind_state(0, vertex_count)
+        self._accessor.copy_to(self._all_state.geometry)
         for mesh in self.scene.meshes:
-            meta = slots[mesh.name].geometry().meta()
-            dof_offset = int(np.asarray(sdk.view(meta.find(sdk.builtin.dof_offset))).item())
-            if dof_offset < 0 or dof_offset % 3:
-                raise RuntimeError(f"libuipc returned an invalid DOF offset for {mesh.name!r}")
-            start = dof_offset // 3
-            part = slice(start, start + len(mesh.vertices))
-            slices[mesh.name] = part
-            if not np.allclose(sdk.view(positions).reshape(-1, 3)[part], mesh.vertices):
-                raise RuntimeError(f"libuipc did not preserve nodal ordering for {mesh.name!r}")
-        return _World(engine, world, native_scene, accessor, state, positions, velocities, slices)
+            self._patches[mesh.name] = []
+            indices = []
+            for slot in slots[mesh.name]:
+                meta = slot.geometry().meta()
+                dof_offset = int(np.asarray(sdk.view(meta.find(sdk.builtin.dof_offset))).item())
+                if dof_offset < 0 or dof_offset % 3:
+                    raise RuntimeError(f"libuipc returned an invalid DOF offset for {mesh.name!r}")
+                start = dof_offset // 3
+                part = np.arange(start, start + len(mesh.vertices), dtype=np.int64)
+                if not np.allclose(self._all_state.positions[part], mesh.vertices):
+                    raise RuntimeError(f"libuipc changed the nodal ordering of {mesh.name!r}")
+                indices.append(part)
+                self._patches[mesh.name].append(self._bind_state(start, len(mesh.vertices)))
+            self._indices[mesh.name] = np.stack(indices)
+        addresses = np.concatenate([indices.ravel() for indices in self._indices.values()])
+        if not np.array_equal(np.sort(addresses), np.arange(vertex_count)):
+            raise RuntimeError("libuipc returned overlapping or incomplete vertex ranges")
 
     def _read_state(self, name: str) -> DeformableState:
-        positions, velocities = [], []
-        for native in self._worlds:
-            native.accessor.copy_to(native.geometry)
-            part = native.slices[name]
-            positions.append(self._uipc.view(native.positions).reshape(-1, 3)[part].copy())
-            velocities.append(self._uipc.view(native.velocities).reshape(-1, 3)[part].copy())
+        assert self._all_state is not None
+        self._accessor.copy_to(self._all_state.geometry)
+        indices = self._indices[name]
         return DeformableState(
-            np.asarray(positions, dtype=np.float32), np.asarray(velocities, dtype=np.float32)
+            self._all_state.positions[indices].astype(np.float32),
+            self._all_state.velocities[indices].astype(np.float32),
         )
 
     def _write_states(self, rows: np.ndarray, states: Mapping[str, DeformableState]) -> None:
-        for index, row in enumerate(rows):
-            native = self._worlds[int(row)]
-            native.accessor.copy_to(native.geometry)
-            positions = self._uipc.view(native.positions).reshape(-1, 3)
-            velocities = self._uipc.view(native.velocities).reshape(-1, 3)
-            for name, state in states.items():
-                part = native.slices[name]
-                positions[part] = state.positions[index]
-                velocities[part] = state.velocities[index]
-            native.accessor.copy_from(native.geometry)
-            if not native.world.is_valid():
-                raise RuntimeError(f"libuipc state commit failed in environment {row}")
+        for name, state in states.items():
+            for index, row in enumerate(rows):
+                patch = self._patches[name][int(row)]
+                patch.positions[:] = state.positions[index]
+                patch.velocities[:] = state.velocities[index]
+                self._accessor.copy_from(patch.geometry)
+        if not self._world.is_valid():
+            raise RuntimeError("libuipc state commit failed")
 
     def _advance(self, nsteps: int) -> None:
-        for native in self._worlds:
-            for _ in range(nsteps):
-                native.world.advance()
-                if not native.world.is_valid() or not native.engine.frame_stats()["converged"]:
-                    raise RuntimeError("libuipc failed to converge a deformable substep")
+        for _ in range(nsteps):
+            self._world.advance()
+            if not self._world.is_valid() or not self._engine.frame_stats()["converged"]:
+                raise RuntimeError("libuipc failed to converge a deformable substep")
 
     def _close_native(self) -> None:
-        self._worlds.clear()
+        self._patches.clear()
+        self._all_state = None
+        self._accessor = self._world = self._native_scene = self._engine = None
         self._workspace.cleanup()

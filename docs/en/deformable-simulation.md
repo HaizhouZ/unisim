@@ -37,7 +37,7 @@ Each mesh declares immutable vertices in metres, integer triangle or tetrahedron
 |---|---|---|
 | Newton 1.5.1 | `uv sync --extra newton`; explicit `device="cuda:0"` or process binding | One VBD model with native world grouping; explicit Warp-to-host nodal snapshots |
 | Isaac Sim 5.1 | Dedicated Python 3.11 Isaac Sim/IsaacLab runtime discovered by `UNISIM_ISAACSIM_PYTHON` or `UNISIM_ISAACSIM_HOME` | Experimental PhysX beta volume and surface deformables; one external Kit worker, packed host shared-memory state |
-| libuipc | Install the CUDA-enabled `uipc` Python package in the host environment; `libuipc` is an empty UniSim extra | Native stable Neo-Hookean tetrahedra and Neo-Hookean shells; one CUDA world per environment, finite-element state accessor |
+| libuipc | Install the CUDA-enabled `uipc` Python package in the host environment; `libuipc` is an empty UniSim extra | Native stable Neo-Hookean tetrahedra, Neo-Hookean shells and discrete shell bending; one CUDA world with native collision-isolated subscenes, finite-element state accessor |
 
 Newton accepts `iterations`, `contact_radius` and `contact_margin` on its deformable factory path. The contact radius defaults to 0.001 m and the collision search margin defaults to 0.05 m. Choose a margin large enough for expected displacement per step and at least twice the radius. The native stiffness and damping defaults govern contact response. libuipc accepts `device_id` and `workspace`; it creates an owned working directory below the supplied workspace or `~/.cache/unisim/libuipc` and removes it at close. Isaac Sim accepts `device_id`, `python` and `worker_timeout_s`.
 

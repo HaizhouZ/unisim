@@ -7,6 +7,7 @@ from collections.abc import Mapping
 import numpy as np
 import pytest
 
+import unisim
 from unisim import (
     DEFORMABLE_BACKEND_SPECS,
     DeformableBackend,
@@ -111,7 +112,13 @@ def test_common_lifecycle_and_validation_are_transactional(tet):
 
 
 def test_capability_manifest(tet):
+    classes = {
+        "newton": "NewtonDeformableBackend",
+        "isaacsim": "IsaacSimDeformableBackend",
+        "libuipc": "LibuipcDeformableBackend",
+    }
     for spec in DEFORMABLE_BACKEND_SPECS:
+        assert issubclass(getattr(unisim, classes[spec.name]), DeformableBackend)
         report = get_deformable_capabilities(spec.name)
         assert report.scope.profile == "deformable"
         assert report.get("deformable.volume").support == SupportLevel.EXACT
