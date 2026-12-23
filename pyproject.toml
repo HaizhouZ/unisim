@@ -128,7 +128,7 @@ isaacgym = []
 isaacsim = []
 # Install the architecture-specific EnJade build and CUDA Torch separately.
 enjade = []
-# libuipc supplies its own CUDA-enabled Python distribution (uipc).
+# libuipc supplies its own CUDA-enabled Python distribution (pyuipc, imported as uipc).
 libuipc = []
 
 [dependency-groups]

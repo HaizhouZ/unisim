@@ -37,7 +37,7 @@ with create_deformable_backend("newton", scene, num_envs=2, sim_dt=0.01, device=
 |---|---|---|
 | Newton 1.5.1 | `uv sync --extra newton`；显式指定 `device="cuda:0"` 或绑定进程设备 | 一个 VBD 模型，使用原生世界分组；显式 Warp 到主机的节点快照 |
 | Isaac Sim 5.1 | 独立 Python 3.11 Isaac Sim/IsaacLab 运行时，通过 `UNISIM_ISAACSIM_PYTHON` 或 `UNISIM_ISAACSIM_HOME` 发现 | 实验性 PhysX beta 体积及表面软体；单个外置 Kit worker，主机共享内存打包状态 |
-| libuipc | 在主机环境安装支持 CUDA 的 `uipc` Python 包；`libuipc` 是 UniSim 空 extra | 原生稳定 Neo-Hookean 四面体、Neo-Hookean 薄壳及离散薄壳弯曲；一个 CUDA 世界中的原生碰撞隔离子场景，有限元状态访问器 |
+| libuipc | 在主机环境安装支持 CUDA 的 `pyuipc` Python 发行包（导入 `uipc`）；`libuipc` 是 UniSim 空 extra | 原生稳定 Neo-Hookean 四面体、Neo-Hookean 薄壳及离散薄壳弯曲；一个 CUDA 世界中的原生碰撞隔离子场景，有限元状态访问器 |
 
 Newton 的软体工厂支持 `iterations`、`contact_radius` 和 `contact_margin`。默认接触半径为 0.001 米，碰撞搜索余量为 0.05 米。应根据每步预期位移选择余量，且余量至少是半径的两倍。接触响应使用原生刚度和阻尼默认值。libuipc 支持 `device_id` 和 `workspace`，会在指定目录或 `~/.cache/unisim/libuipc` 下创建独占工作目录，在关闭时清理。Isaac Sim 支持 `device_id`、`python` 和 `worker_timeout_s`。
 

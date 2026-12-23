@@ -12,8 +12,9 @@ import numpy as np
 
 from unisim.backend.deformable import DeformableBackend, DeformableState
 from unisim.backend.subprocess_ipc.cuda_ipc import CudaIpcError, get_device_identity
-from unisim.errors import OptionalDependencyError
 from unisim.scene.deformables import DeformableMesh, DeformableSceneCfg
+
+from .dependencies import LibuipcDependencyError, load_libuipc_dependencies
 
 
 @dataclass
@@ -40,25 +41,14 @@ class LibuipcDeformableBackend(DeformableBackend):
         super().__init__(scene, num_envs, sim_dt)
         if isinstance(device_id, bool) or not isinstance(device_id, int) or device_id < 0:
             raise ValueError("device_id must be a nonnegative integer")
-        try:
-            import uipc
-            import uipc.constitution
-            import uipc.core
-            import uipc.geometry
-            from uipc.core import FiniteElementStateAccessorFeature
-        except (ImportError, OSError) as exc:
-            raise OptionalDependencyError(
-                "libuipc requires its CUDA-enabled Python package 'uipc' with "
-                "FiniteElementStateAccessorFeature; install the libuipc runtime"
-            ) from exc
+        self._uipc = load_libuipc_dependencies()
+        self._feature_type = self._uipc.core.FiniteElementStateAccessorFeature
         try:
             get_device_identity(device_id)
         except CudaIpcError as exc:
-            raise OptionalDependencyError(
+            raise LibuipcDependencyError(
                 f"libuipc cannot use CUDA device {device_id}: {exc}"
             ) from exc
-        self._uipc = uipc
-        self._feature_type = FiniteElementStateAccessorFeature
         parent = Path(workspace or Path.home() / ".cache" / "unisim" / "libuipc")
         parent.mkdir(parents=True, exist_ok=True)
         self._workspace = TemporaryDirectory(prefix="worlds-", dir=parent)
