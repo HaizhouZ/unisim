@@ -15,17 +15,21 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import entry_points
-from typing import Any, Generic, TypeVar, cast
+from typing import Any, Generic, TypeVar, cast, overload
 
 import numpy as np
 
 from .backend.base import SimBackend
+from .backend.deformable import DeformableBackend
+from .capabilities.deformables import get_deformable_capabilities
 from .capabilities.validation import (
     SemanticRequirements,
+    SemanticValidationError,
     validate_semantic_requirements,
 )
 from .errors import BackendError, OptionalDependencyError
 from .manifest import (
+    DEFORMABLE_BACKEND_SPECS,
     PERCEPTION_CONTRACT_VERSION,
     PERCEPTION_CONTRACT_VERSION_ATTRIBUTE,
     REFERENCE_PLUGIN,
@@ -38,9 +42,60 @@ from .perception.fake_ray import FakeRayCaster
 from .perception.fake_render import FakeBatchRenderer
 from .perception.ray_query import RayCaster, ray_caster_spec
 from .perception.tactile import TactileSensor
-from .scene import SceneCfg, require_scene_composition_support
+from .scene import DeformableSceneCfg, SceneCfg, require_scene_composition_support
 
 
+def create_deformable_backend(
+    backend_type: str,
+    scene: DeformableSceneCfg,
+    num_envs: int = 1,
+    sim_dt: float = 0.01,
+    *,
+    semantic_requirements: SemanticRequirements | None = None,
+    **kwargs: Any,
+) -> DeformableBackend:
+    """Create a native finite-element simulation without loading unrelated SDKs."""
+    spec = next((spec for spec in DEFORMABLE_BACKEND_SPECS if spec.name == backend_type), None)
+    if spec is None:
+        raise ValueError(f"unknown UniSim deformable backend: {backend_type!r}")
+    if spec.status != "available":
+        raise BackendError(f"deformable backend {backend_type!r} is not currently available")
+    if semantic_requirements is not None:
+        validate_semantic_requirements(
+            get_deformable_capabilities(backend_type), semantic_requirements
+        )
+        if semantic_requirements.configuration:
+            raise SemanticValidationError(
+                f"{backend_type}/deformable: no materialized configuration report is available"
+            )
+    if backend_type == "newton":
+        from .backend.newton.deformable import NewtonDeformableBackend
+
+        return NewtonDeformableBackend(scene, num_envs, sim_dt, **kwargs)
+    if backend_type == "isaacsim":
+        from .backend.isaacsim.deformable import IsaacSimDeformableBackend
+
+        return IsaacSimDeformableBackend(scene, num_envs, sim_dt, **kwargs)
+    if backend_type == "libuipc":
+        from .backend.libuipc.deformable import LibuipcDeformableBackend
+
+        return LibuipcDeformableBackend(scene, num_envs, sim_dt, **kwargs)
+    raise BackendError(f"deformable backend {backend_type!r} has no adapter implementation")
+
+
+@overload
+def create_backend(
+    backend_type: str,
+    scene: DeformableSceneCfg,
+    num_envs: int = 1,
+    sim_dt: float | None = None,
+    *,
+    semantic_requirements: SemanticRequirements | None = None,
+    **kwargs: Any,
+) -> DeformableBackend: ...
+
+
+@overload
 def create_backend(
     backend_type: str,
     scene: SceneCfg | None = None,
@@ -49,15 +104,36 @@ def create_backend(
     *,
     semantic_requirements: SemanticRequirements | None = None,
     **kwargs: Any,
-) -> SimBackend:
+) -> SimBackend: ...
+
+
+def create_backend(
+    backend_type: str,
+    scene: SceneCfg | DeformableSceneCfg | None = None,
+    num_envs: int = 1,
+    sim_dt: float | None = None,
+    *,
+    semantic_requirements: SemanticRequirements | None = None,
+    **kwargs: Any,
+) -> SimBackend | DeformableBackend:
     """Construct a backend, optionally requiring declared and materialized semantics.
 
-    An omitted sim_dt uses the adapter configuration or defaults to 0.01 seconds.
+    A DeformableSceneCfg selects the finite-element adapter contract. An omitted
+    sim_dt uses the adapter configuration or defaults to 0.01 seconds.
 
     Strict requirements are checked on the cold path only. Existing adapter
     audits remain authoritative when requirements are omitted. A failed
     post-construction check releases scene assets and any worker resources.
     """
+    if isinstance(scene, DeformableSceneCfg):
+        return create_deformable_backend(
+            backend_type,
+            scene,
+            num_envs,
+            0.01 if sim_dt is None else sim_dt,
+            semantic_requirements=semantic_requirements,
+            **kwargs,
+        )
     if semantic_requirements is None:
         return _create_backend(backend_type, scene, num_envs, sim_dt, **kwargs)
     if not isinstance(semantic_requirements, SemanticRequirements):

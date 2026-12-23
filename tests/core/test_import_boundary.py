@@ -11,7 +11,7 @@ def test_import_does_not_pull_unilab_or_engine_modules():
         "import sys, unisim; "
         "blocked = [name for name in sys.modules if name == 'unilab' or "
         "name.startswith(('hydra', 'torch', 'gymnasium', 'mujoco', 'mjbatch', 'motrixsim', "
-        "'enjade', 'newton', 'warp', 'cupy', 'unitac', 'superdex'))]; "
+        "'enjade', 'newton', 'warp', 'cupy', 'unitac', 'superdex', 'uipc', 'isaaclab'))]; "
         "assert not blocked, blocked"
     )
     result = subprocess.run(
@@ -67,7 +67,7 @@ import sys
 
 blocked = {'unilab', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp', 'cupy',
            'enjade', 'newton', 'genesis', 'superdex', 'isaacgym', 'isaacsim', 'torch',
-           'unitac', 'omni'}
+           'unitac', 'omni', 'uipc', 'isaaclab'}
 
 class NoSDKs(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -76,6 +76,11 @@ class NoSDKs(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, NoSDKs())
 from unisim import ADAPTER_SPECS, CapabilityReport, FakeBackend, get_adapter_capabilities
+from unisim import DEFORMABLE_BACKEND_SPECS, get_deformable_capabilities
+for spec in DEFORMABLE_BACKEND_SPECS:
+    report = get_deformable_capabilities(spec.name)
+    assert isinstance(report, CapabilityReport)
+    assert not any(item.runtime_verified(report.scope) for item in report.declarations)
 from unisim.capabilities.inventory import get_tensor_platform_profiles
 for spec in ADAPTER_SPECS:
     for profile in ('default', 'unrecorded-profile'):

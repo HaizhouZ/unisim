@@ -33,6 +33,7 @@ from .backend.base import (
     validate_debug_overlays,
     validate_torch_device,
 )
+from .backend.deformable import DeformableBackend, DeformableState
 from .backend.fake import FakeBackend
 from .backend.floating_root_servo import FloatingRootServoGainRandomization
 from .backend.packed_reset import (
@@ -54,12 +55,14 @@ from .capabilities import (
     SemanticValidationError,
     SupportLevel,
     get_adapter_capabilities,
+    get_deformable_capabilities,
     validate_semantic_requirements,
 )
 from .conformance import (
     assert_backend_conformance,
     assert_batch_renderer_conformance,
     assert_body_pose_provider_conformance,
+    assert_deformable_backend_conformance,
     assert_floating_root_servo_conformance,
     assert_perception_stack_conformance,
     assert_ray_caster_conformance,
@@ -73,11 +76,13 @@ from .errors import (
 from .factory import (
     create_backend,
     create_batch_renderer,
+    create_deformable_backend,
     create_ray_caster,
     create_tactile_sensor,
 )
 from .manifest import (
     ADAPTER_SPECS,
+    DEFORMABLE_BACKEND_SPECS,
     PERCEPTION_CONTRACT_VERSION,
     PERCEPTION_CONTRACT_VERSION_ATTRIBUTE,
     AdapterSpec,
@@ -129,6 +134,7 @@ from .perception import (
     require_ray_trace_query,
     require_render_scene_support,
 )
+from .scene.deformables import DeformableMesh, DeformableSceneCfg
 from .scene.entities import (
     EntityInitialState,
     EntityStatePatch,
@@ -166,6 +172,7 @@ __all__ = [
     "CapabilityScope",
     "SupportLevel",
     "get_adapter_capabilities",
+    "get_deformable_capabilities",
     "SemanticRequirements",
     "SemanticValidationError",
     "validate_semantic_requirements",
@@ -179,6 +186,12 @@ __all__ = [
     "BodyPairContactBatch",
     "ContactWrenchViews",
     "ADAPTER_SPECS",
+    "DEFORMABLE_BACKEND_SPECS",
+    "DeformableBackend",
+    "DeformableMesh",
+    "DeformableSceneCfg",
+    "DeformableState",
+    "create_deformable_backend",
     "AdapterSpec",
     "CameraCfg",
     "DebugOverlayGetter",
@@ -234,6 +247,7 @@ __all__ = [
     "UnsupportedCapabilityError",
     "torch_device_matches",
     "assert_backend_conformance",
+    "assert_deformable_backend_conformance",
     "assert_batch_renderer_conformance",
     "assert_body_pose_provider_conformance",
     "assert_floating_root_servo_conformance",

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a portable finite-element scene and nodal state lifecycle with lazy Newton VBD, Isaac Sim PhysX deformable, and libuipc adapters. The `create_deformable_backend()` factory supports tetrahedra and triangle shells, replicated environments, fixed timestep stepping, and selected nodal commits. See `docs/en/deformable-simulation.md` for runtime profiles and conformance scope.
+
 - EnJade exposes cloth and tetrahedral vertex observations, mean velocity and spatial bounds on CUDA. Its playback plan supports headless policy evaluation.
 
 - EnJade loads native `.npz` scenes, resolves joint and floating state columns, and supports packed resets and named link and plane-contact tensor sensors.

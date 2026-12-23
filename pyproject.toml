@@ -128,6 +128,8 @@ isaacgym = []
 isaacsim = []
 # Install the architecture-specific EnJade build and CUDA Torch separately.
 enjade = []
+# libuipc supplies its own CUDA-enabled Python distribution (uipc).
+libuipc = []
 
 [dependency-groups]
 # pyright is pinned to match the sister unilab-rl repository so both projects

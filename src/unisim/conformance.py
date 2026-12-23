@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from .backend.base import SimBackend, TensorExecution
+from .backend.deformable import DeformableBackend, DeformableState
 from .backend.floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
 from .dr.types import RESET_TERM_SPECS, TensorResetRandomizationPayload
 from .errors import BackendCapability, BackendError, UnsupportedCapabilityError
@@ -36,6 +37,52 @@ from .perception.stack import PerceptionStack, RayCasterFactory, RendererFactory
 
 _RESET_DELTA_TERMS = frozenset(spec.name for spec in RESET_TERM_SPECS if spec.is_delta)
 _RESET_TERM_TAIL_NDIMS = {spec.name: spec.tail_ndim for spec in RESET_TERM_SPECS}
+
+
+def assert_deformable_backend_conformance(backend: DeformableBackend) -> None:
+    """Exercise nodal ordering, selected state commits, and reset on a fresh scene."""
+    assert backend.get_deformable_names() == tuple(mesh.name for mesh in backend.scene.meshes)
+    assert backend.num_envs > 0
+    backend.reset()
+    expected = {}
+    for mesh in backend.scene.meshes:
+        state = backend.get_deformable_state(mesh.name)
+        shape = (backend.num_envs, len(mesh.vertices), 3)
+        assert state.positions.shape == shape and state.velocities.shape == shape
+        assert state.positions.dtype == np.float32 and state.velocities.dtype == np.float32
+        np.testing.assert_allclose(
+            state.positions, np.broadcast_to(mesh.vertices, shape), atol=1e-6
+        )
+        np.testing.assert_allclose(state.velocities, 0.0, atol=1e-6)
+        expected[mesh.name] = state
+    backend.step(2)
+    stepped = {name: backend.get_deformable_state(name) for name in expected}
+    assert all(np.isfinite(state.positions).all() for state in stepped.values())
+    selected = [backend.num_envs - 1]
+    first = backend.get_deformable_names()[0]
+    initial = expected[first]
+    changed = DeformableState(
+        initial.positions[selected] + [0.0, 0.0, 0.01], np.zeros_like(initial.velocities[selected])
+    )
+    backend.set_deformable_state({first: changed}, selected)
+    after = backend.get_deformable_state(first)
+    np.testing.assert_allclose(after.positions[selected], changed.positions, atol=1e-6)
+    np.testing.assert_allclose(after.velocities[selected], changed.velocities, atol=1e-6)
+    np.testing.assert_array_equal(after.positions[:-1], stepped[first].positions[:-1])
+    np.testing.assert_array_equal(after.velocities[:-1], stepped[first].velocities[:-1])
+    after.positions.fill(123)
+    np.testing.assert_allclose(
+        backend.get_deformable_state(first).positions[selected], changed.positions, atol=1e-6
+    )
+    backend.reset(selected)
+    for name, initial in expected.items():
+        state = backend.get_deformable_state(name)
+        np.testing.assert_allclose(
+            state.positions[selected], initial.positions[selected], atol=1e-6
+        )
+        np.testing.assert_allclose(state.velocities[selected], 0.0, atol=1e-6)
+        np.testing.assert_array_equal(state.positions[:-1], stepped[name].positions[:-1])
+        np.testing.assert_array_equal(state.velocities[:-1], stepped[name].velocities[:-1])
 
 
 def assert_ray_caster_conformance(caster: RayCaster) -> None:
