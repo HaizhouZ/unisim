@@ -89,3 +89,5 @@ Newton 的软体工厂支持 `iterations`、`contact_radius` 和 `contact_margin
 `assert_deformable_backend_conformance(backend)` 验证具名网格顺序、状态形状、选定状态写入、独立主机快照和重置隔离。按运行时启用的测试 `tests/adapters/test_deformable_backends.py` 还通过真实求解器验证下落、非均匀节点速度产生的形变及地面接触。请在各个可选运行时环境执行该测试；基础测试套件覆盖无需 SDK 的契约验证，不会安装引擎 SDK。Isaac Sim 源码接入和 worker IPC 可独立于 SDK 测试。真实求解器测试已在本地 NVIDIA RTX 4090 上通过，使用 Newton 1.5.1、Isaac Sim 5.1.0 / IsaacLab 2.3.0 和 pyuipc 1.0.1，包含 Isaac 环境物理重叠时的碰撞隔离检查。
 
 运行时测试 `tests/adapters/newton/test_coupled_deformables.py` 和 `tests/adapters/isaacsim/test_coupled_deformables.py` 在两个环境中验证固定基座滑动关节平板与声明的四面体和三角网格接触，检查设备发布地址、选行节点写入与联合重置，并测量关节体接触反馈。Newton 测试覆盖常规步进、原生 CUDA Graph capture、持久设备节点力及薄壳持续接触载荷。Isaac 测试验证体积软体反作用与薄壳碰撞；独立 libuipc 测试 `tests/adapters/libuipc/test_deformable_runtime.py` 验证原生 CUDA 快照、主机力写入及双向原生 affine/FEM 接触。
+
+配套 UniLab `soft_gripper_lift` 训练配置也已在本地 RTX 4090 上使用 Torch 2.14.0 和相同引擎版本验证。Newton 使用 32 个环境、256 个环境步完成一次 PPO 学习迭代，Isaac Sim 使用 8 个环境、64 个环境步完成一次迭代，两者均保存了 checkpoint。任务包含三个滑动关节的夹爪和一个四面体软体，覆盖场景构建、packed episode reset、设备端观测、驱动策略与学习器更新。
