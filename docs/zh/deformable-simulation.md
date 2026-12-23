@@ -45,4 +45,4 @@ Newton 的软体工厂支持 `iterations`、`contact_radius` 和 `contact_margin
 
 ## 验证
 
-`assert_deformable_backend_conformance(backend)` 验证具名网格顺序、状态形状、选定状态写入、独立主机快照和重置隔离。按运行时启用的测试 `tests/adapters/test_deformable_backends.py` 还通过真实求解器验证下落、非均匀节点速度产生的形变及地面接触。请在各个可选运行时环境执行该测试；基础测试套件覆盖无需 SDK 的契约验证，不会安装引擎 SDK。Isaac Sim 源码接入和 worker IPC 可独立于 SDK 测试，数值验收需要专用 5.1 运行时。
+`assert_deformable_backend_conformance(backend)` 验证具名网格顺序、状态形状、选定状态写入、独立主机快照和重置隔离。按运行时启用的测试 `tests/adapters/test_deformable_backends.py` 还通过真实求解器验证下落、非均匀节点速度产生的形变及地面接触。请在各个可选运行时环境执行该测试；基础测试套件覆盖无需 SDK 的契约验证，不会安装引擎 SDK。Isaac Sim 源码接入和 worker IPC 可独立于 SDK 测试。真实求解器测试已在本地 NVIDIA RTX 4090 上通过，使用 Newton 1.5.1、Isaac Sim 5.1.0 / IsaacLab 2.3.0 和 pyuipc 1.0.1，包含 Isaac 环境物理重叠时的碰撞隔离检查。
