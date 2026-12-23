@@ -56,6 +56,7 @@ from unisim.backend.isaacsim.physx_solver import (  # noqa: E402
 )
 from unisim.backend.isaacsim.tensor_ipc import (  # noqa: E402
     ISAACSIM_CUDA_ATTACH,
+    ISAACSIM_CUDA_DEFORMABLE,
     ISAACSIM_CUDA_READY,
     ISAACSIM_CUDA_RESET,
     ISAACSIM_CUDA_STEP,
@@ -802,6 +803,8 @@ def _dispatch(ctx: Any, protocol: Any, cmd: str, payload: Any) -> tuple[str, Any
         return protocol.CMD_READY, ctx.step_cuda_ipc(payload)
     if cmd == ISAACSIM_CUDA_RESET:
         return protocol.CMD_READY, ctx.reset_cuda_ipc(payload)
+    if cmd == ISAACSIM_CUDA_DEFORMABLE:
+        return protocol.CMD_READY, ctx.deformable_cuda_ipc(payload)
     if cmd == protocol.CMD_STEP:
         return protocol.CMD_READY, ctx.step(payload)
     if cmd == protocol.CMD_SET_STATE:

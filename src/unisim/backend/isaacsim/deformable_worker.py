@@ -26,6 +26,113 @@ def _load_protocol(path: str) -> Any:
     return module
 
 
+def author_deformable_meshes(
+    stage: Any, meshes: list[dict[str, Any]], env_paths: list[str], origins: np.ndarray
+) -> None:
+    """Author the same native beta schemas in standalone and coupled scenes."""
+    from omni.physx.scripts import deformableUtils
+    from pxr import Usd, UsdGeom, UsdShade, Vt
+
+    for mesh in meshes:
+        mesh["vertices"] = np.asarray(mesh["vertices"], dtype=np.float32)
+        mesh["elements"] = np.asarray(mesh["elements"], dtype=np.int32)
+    for column, mesh in enumerate(meshes):
+        elements = mesh["elements"]
+        volume = elements.shape[1] == 4
+        material = UsdShade.Material.Define(stage, f"/World/unisim_deformable_material_{column}")
+        material_prim = material.GetPrim()
+        for schema in ("OmniPhysicsBaseMaterialAPI", "OmniPhysicsDeformableMaterialAPI"):
+            if not material_prim.ApplyAPI(schema):
+                raise RuntimeError(f"PhysX deformable beta schema is unavailable: {schema}")
+        material_prim.GetAttribute("omniphysics:density").Set(mesh["density"])
+        material_prim.GetAttribute("omniphysics:youngsModulus").Set(mesh["youngs_modulus"])
+        material_prim.GetAttribute("omniphysics:poissonsRatio").Set(mesh["poisson_ratio"])
+        if not volume:
+            if not material_prim.ApplyAPI("OmniPhysicsSurfaceDeformableMaterialAPI"):
+                raise RuntimeError("PhysX surface deformable material schema is unavailable")
+            material_prim.GetAttribute("omniphysics:surfaceThickness").Set(mesh["thickness"])
+            bending = mesh["youngs_modulus"] / (12 * (1 - mesh["poisson_ratio"] ** 2))
+            material_prim.GetAttribute("omniphysics:surfaceBendStiffness").Set(bending)
+        for row, env_path in enumerate(env_paths):
+            path = f"{env_path}/unisim_deformable_{column}"
+            world_vertices = mesh["vertices"] + origins[row]
+            points = Vt.Vec3fArray.FromNumpy(world_vertices)
+            if volume:
+                native = UsdGeom.TetMesh.Define(stage, path)
+                native.GetPointsAttr().Set(points)
+                native.GetTetVertexIndicesAttr().Set(Vt.Vec4iArray.FromNumpy(elements))
+                native.GetSurfaceFaceVertexIndicesAttr().Set(
+                    UsdGeom.TetMesh.ComputeSurfaceFaces(native, Usd.TimeCode.Default())
+                )
+                ok = deformableUtils.set_physics_volume_deformable_body(stage, native.GetPath())
+            else:
+                native = UsdGeom.Mesh.Define(stage, path)
+                native.GetPointsAttr().Set(points)
+                native.GetFaceVertexCountsAttr().Set([3] * len(elements))
+                native.GetFaceVertexIndicesAttr().Set(elements.ravel().tolist())
+                ok = deformableUtils.set_physics_surface_deformable_body(stage, native.GetPath())
+            if not ok:
+                raise RuntimeError(f"failed to author deformable body {path}")
+            native.SetResetXformStack(True)
+            native.GetExtentAttr().Set(
+                Vt.Vec3fArray.FromNumpy(
+                    np.stack(
+                        (
+                            world_vertices.min(axis=0),
+                            world_vertices.max(axis=0),
+                        )
+                    )
+                )
+            )
+            UsdShade.MaterialBindingAPI.Apply(native.GetPrim()).Bind(
+                material, UsdShade.Tokens.weakerThanDescendants, "physics"
+            )
+
+
+def bind_deformable_meshes(
+    meshes: list[dict[str, Any]], env_paths: list[str], origins: np.ndarray
+) -> tuple[Any, dict[str, tuple[Any, np.ndarray, slice]]]:
+    """Audit the frozen native node/element ordering before exposing a view."""
+    import omni.physics.tensors as tensors
+
+    count = len(env_paths)
+    views: dict[str, tuple[Any, np.ndarray, slice]] = {}
+    sim_view = tensors.create_simulation_view("torch")
+    offset = 0
+    for column, mesh in enumerate(meshes):
+        volume = mesh["elements"].shape[1] == 4
+        pattern = f"/World/envs/env_*/unisim_deformable_{column}"
+        make_view = (
+            sim_view.create_volume_deformable_body_view
+            if volume
+            else sim_view.create_surface_deformable_body_view
+        )
+        view = make_view(pattern)
+        paths = tuple(str(path) for path in view.prim_paths)
+        expected = tuple(f"{env}/unisim_deformable_{column}" for env in env_paths)
+        if len(paths) != count or set(paths) != set(expected):
+            raise RuntimeError(f"PhysX did not bind the expected bodies for {mesh['name']}")
+        index = np.asarray([paths.index(path) for path in expected], dtype=np.int32)
+        vertices = len(mesh["vertices"])
+        if view.max_simulation_nodes_per_body != vertices:
+            raise RuntimeError(f"PhysX changed the vertex count of {mesh['name']}")
+        rest = view.get_rest_nodal_positions().detach().cpu().numpy()[index]
+        if rest.shape != (count, vertices, 3) or not np.allclose(
+            rest, mesh["vertices"][None] + origins, atol=1e-6
+        ):
+            raise RuntimeError(f"PhysX changed the rest node ordering of {mesh['name']}")
+        elements = view.get_simulation_element_indices().detach().cpu().numpy()
+        expected_elements = {tuple(sorted(element)) for element in mesh["elements"]}
+        if elements.shape[1:] != mesh["elements"].shape or any(
+            {tuple(sorted(element)) for element in row} != expected_elements for row in elements
+        ):
+            raise RuntimeError(f"PhysX changed the element connectivity of {mesh['name']}")
+        part = slice(offset, offset + vertices)
+        views[mesh["name"]] = view, index, part
+        offset += vertices
+    return sim_view, views
+
+
 class _Worker:
     def __init__(self) -> None:
         self.app: Any = None
@@ -49,11 +156,9 @@ class _Worker:
         ).app
         import carb
         import isaaclab.sim as sim_utils
-        import omni.physics.tensors as tensors
         import torch
         from isaacsim.core.cloner import GridCloner
-        from omni.physx.scripts import deformableUtils
-        from pxr import Usd, UsdGeom, UsdShade, Vt
+        from pxr import UsdGeom
 
         carb.settings.get_settings().set_bool("/persistent/physics/enableDeformableBeta", True)
         self.torch = torch
@@ -72,7 +177,6 @@ class _Worker:
         meshes = payload["meshes"]
         for mesh in meshes:
             mesh["vertices"] = np.asarray(mesh["vertices"], dtype=np.float32)
-            mesh["elements"] = np.asarray(mesh["elements"], dtype=np.int32)
         count = payload["num_envs"]
         # Physical clone positions reduce broadphase work. Collision groups
         # provide isolation even if an object is reset far outside its clone.
@@ -85,58 +189,7 @@ class _Worker:
         env_paths = [f"/World/envs/env_{row}" for row in range(count)]
         for env in env_paths:
             UsdGeom.Xform.Define(stage, env)
-        for column, mesh in enumerate(meshes):
-            elements = mesh["elements"]
-            volume = elements.shape[1] == 4
-            material = UsdShade.Material.Define(stage, f"/World/materials/mesh_{column}")
-            material_prim = material.GetPrim()
-            for schema in ("OmniPhysicsBaseMaterialAPI", "OmniPhysicsDeformableMaterialAPI"):
-                if not material_prim.ApplyAPI(schema):
-                    raise RuntimeError(f"PhysX deformable beta schema is unavailable: {schema}")
-            material_prim.GetAttribute("omniphysics:density").Set(mesh["density"])
-            material_prim.GetAttribute("omniphysics:youngsModulus").Set(mesh["youngs_modulus"])
-            material_prim.GetAttribute("omniphysics:poissonsRatio").Set(mesh["poisson_ratio"])
-            if not volume:
-                if not material_prim.ApplyAPI("OmniPhysicsSurfaceDeformableMaterialAPI"):
-                    raise RuntimeError("PhysX surface deformable material schema is unavailable")
-                material_prim.GetAttribute("omniphysics:surfaceThickness").Set(mesh["thickness"])
-                bending = mesh["youngs_modulus"] / (12 * (1 - mesh["poisson_ratio"] ** 2))
-                material_prim.GetAttribute("omniphysics:surfaceBendStiffness").Set(bending)
-            for row in range(count):
-                path = f"/World/envs/env_{row}/mesh_{column}"
-                world_vertices = mesh["vertices"] + self.origins[row]
-                points = Vt.Vec3fArray.FromNumpy(world_vertices)
-                if volume:
-                    native = UsdGeom.TetMesh.Define(stage, path)
-                    native.GetPointsAttr().Set(points)
-                    native.GetTetVertexIndicesAttr().Set(Vt.Vec4iArray.FromNumpy(elements))
-                    native.GetSurfaceFaceVertexIndicesAttr().Set(
-                        UsdGeom.TetMesh.ComputeSurfaceFaces(native, Usd.TimeCode.Default())
-                    )
-                    ok = deformableUtils.set_physics_volume_deformable_body(stage, native.GetPath())
-                else:
-                    native = UsdGeom.Mesh.Define(stage, path)
-                    native.GetPointsAttr().Set(points)
-                    native.GetFaceVertexCountsAttr().Set([3] * len(elements))
-                    native.GetFaceVertexIndicesAttr().Set(elements.ravel().tolist())
-                    ok = deformableUtils.set_physics_surface_deformable_body(
-                        stage, native.GetPath()
-                    )
-                if not ok:
-                    raise RuntimeError(f"failed to author deformable body {path}")
-                native.GetExtentAttr().Set(
-                    Vt.Vec3fArray.FromNumpy(
-                        np.stack(
-                            (
-                                world_vertices.min(axis=0),
-                                world_vertices.max(axis=0),
-                            )
-                        )
-                    )
-                )
-                UsdShade.MaterialBindingAPI.Apply(native.GetPrim()).Bind(
-                    material, UsdShade.Tokens.weakerThanDescendants, "physics"
-                )
+        author_deformable_meshes(stage, meshes, env_paths, self.origins)
         if count > 1:
             cloner = GridCloner(spacing=spacing, stage=stage)
             cloner.filter_collisions(
@@ -146,39 +199,7 @@ class _Worker:
                 global_paths=["/World/ground"] if payload["ground"] else [],
             )
         self.sim.reset()
-        self.sim_view = tensors.create_simulation_view("torch")
-        offset = 0
-        for column, mesh in enumerate(meshes):
-            volume = mesh["elements"].shape[1] == 4
-            pattern = f"/World/envs/env_*/mesh_{column}"
-            make_view = (
-                self.sim_view.create_volume_deformable_body_view
-                if volume
-                else self.sim_view.create_surface_deformable_body_view
-            )
-            view = make_view(pattern)
-            paths = tuple(str(path) for path in view.prim_paths)
-            expected = tuple(f"/World/envs/env_{row}/mesh_{column}" for row in range(count))
-            if len(paths) != count or set(paths) != set(expected):
-                raise RuntimeError(f"PhysX did not bind the expected bodies for {mesh['name']}")
-            index = np.asarray([paths.index(path) for path in expected], dtype=np.int32)
-            vertices = len(mesh["vertices"])
-            if view.max_simulation_nodes_per_body != vertices:
-                raise RuntimeError(f"PhysX changed the vertex count of {mesh['name']}")
-            rest = view.get_rest_nodal_positions().detach().cpu().numpy()[index]
-            if rest.shape != (count, vertices, 3) or not np.allclose(
-                rest, mesh["vertices"][None] + self.origins, atol=1e-6
-            ):
-                raise RuntimeError(f"PhysX changed the rest node ordering of {mesh['name']}")
-            elements = view.get_simulation_element_indices().detach().cpu().numpy()
-            expected_elements = {tuple(sorted(element)) for element in mesh["elements"]}
-            if elements.shape[1:] != mesh["elements"].shape or any(
-                {tuple(sorted(element)) for element in row} != expected_elements for row in elements
-            ):
-                raise RuntimeError(f"PhysX changed the element connectivity of {mesh['name']}")
-            part = slice(offset, offset + vertices)
-            self.views[mesh["name"]] = view, index, part
-            offset += vertices
+        self.sim_view, self.views = bind_deformable_meshes(meshes, env_paths, self.origins)
         self.shm = shared_memory.SharedMemory(name=payload["shm"], create=False)
         resource_tracker.unregister(self.shm._name, "shared_memory")
         self.slot = np.ndarray(tuple(payload["shape"]), dtype=np.float32, buffer=self.shm.buf)

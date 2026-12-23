@@ -2,7 +2,7 @@
 
 [English](deformable-simulation.md) | [中文](../zh/deformable-simulation.md)
 
-UniSim provides a finite-element scene contract for meshes simulated by Newton VBD, Isaac Sim PhysX, or libuipc. Use `create_deformable_backend()` for deformable scenes, or pass `DeformableSceneCfg` to the standard `create_backend()` factory. Both return the `DeformableBackend` contract. A coupled articulation/deformable scene is currently unsupported by the portable finite-element contract.
+UniSim provides a finite-element scene contract for meshes simulated by Newton VBD, Isaac Sim PhysX, or libuipc. Use `create_deformable_backend()` for a standalone deformable scene, or pass `DeformableSceneCfg` to the standard `create_backend()` factory. Both return the `DeformableBackend` contract. Use `SceneCfg.deformable_meshes` and the existing `SimBackend` lifecycle to simulate meshes together with articulated robots in supported coupled profiles.
 
 ## Construct and step a scene
 
@@ -31,6 +31,47 @@ Each mesh declares immutable vertices in metres, integer triangle or tetrahedron
 
 `set_deformable_state({name: DeformableState(positions, velocities)}, env_ids)` writes selected rows in the supplied selector order. Omit `env_ids` for all environments. Multiple object writes are validated in full before native submission. A failure during the native submission faults the backend. `reset(env_ids)` restores all declared meshes to their rest positions with zero nodal velocities. Readback after a successful reset is authoritative without an extra physics step.
 
+## Coupled training scenes
+
+Declare the rigid source as usual, with a fixed or floating articulation in `entity_assets`, and add named meshes to the scene. The example below reuses the `solid` mesh declared above.
+
+```python
+import torch
+from unisim import create_backend
+from unisim.dr.types import ModelSourceDescriptor
+from unisim.scene import SceneCfg
+from unisim.scene.entities import SceneEntitySpec
+
+scene = SceneCfg(
+    entity_assets=(SceneEntitySpec(
+        "robot", ModelSourceDescriptor("robot.xml"), root_mode="fixed"
+    ),),
+    deformable_meshes=(solid,),
+)
+sim = create_backend("newton", scene, 32, 0.002, newton_device="cuda:0")
+nodes = sim.get_deformable_views("solid")
+rigid = sim.get_state_views()
+forces = torch.zeros_like(nodes["positions"]).contiguous()
+forces[0, :, 2] = 0.1
+sim.set_deformable_force_tensor("solid", forces)
+ctrl = torch.zeros((sim.num_envs, sim.num_actuators), device=forces.device)
+sim.step_tensor(ctrl)
+sim.set_deformable_force_tensor("solid", torch.zeros_like(forces))
+rows = torch.tensor([0], device=forces.device)
+sim.set_state_tensor(rows, rigid["qpos"][rows], rigid["qvel"][rows])
+sim.close()
+```
+
+`get_deformable_names()` returns declared mesh names, and `get_deformable_views(name)` returns stable, logically read-only `positions` and `velocities` Torch views with shape `(num_envs, num_vertices, 3)`, in environment-local world coordinates. Addresses remain stable through stepping and reset. `set_deformable_state_tensor(name, env_indices, positions, velocities)` accepts selected rows in selector order. `reset_deformables_tensor(env_indices)` restores rest positions and zero velocities without changing the rigid positions and velocities. Normal selected rigid state commits, including packed mask resets, reset the corresponding deformable rows in the same lifecycle. `set_deformable_force_tensor(name, forces)` supplies persistent world-frame nodal forces in newtons, applied at every substep until overwritten, including after resets.
+
+| Coupled runtime | Rigid/deformable contact | Device state | Device nodal force |
+|---|---|---|---|
+| Newton 1.5.1 | Native experimental lagged-impulse proxy between SolverMuJoCo and SolverVBD; volume impulse and sustained shell load feedback tested | Torch alias of the native coupled parent-model arrays | Supported |
+| Isaac Sim 5.1 | Mapped entity scene with PhysX beta; volume feedback and surface contact tested. Reciprocal shell response was not observed in the plate fixture | Stable CUDA IPC tensors, published by device-to-device copies from PhysX | Unavailable in the installed deformable tensor API |
+| libuipc 1.0.1 | Native affine/FEM contact tested independently. Portable articulated `SceneCfg` is unsupported by the adapter | Standalone device-to-device snapshots via FEM accessor | Standalone host nodal force only |
+
+Newton uses the same rigid importer, actuator controls, packed resets and rigid state views as its existing adapter. The proxy solver uses native lagged feedback and separate subsolver state internally; transient impacts and thin shells can require smaller timesteps or appropriate contact parameters. Coupled Newton accepts `deformable_iterations`, `deformable_contact_radius`, and `deformable_contact_margin`. Isaac requires `entity_assets` and `isaacsim_tensor_cuda_ipc=True` when using the factory, with the 5.1 worker runtime. `get_deformable_capabilities(engine, profile="coupled")` declares the portable profile and `sim.get_deformable_capabilities()` reports the instance. Negotiate `deformable.state.alias`, `deformable.force.tensor`, and the separate `deformable.articulation.volume_feedback` / `deformable.articulation.surface_feedback` keys when required by a task.
+
 ## Runtime profiles
 
 | Runtime | Setup | Simulation and data plane |
@@ -41,8 +82,10 @@ Each mesh declares immutable vertices in metres, integer triangle or tetrahedron
 
 Newton accepts `iterations`, `contact_radius` and `contact_margin` on its deformable factory path. The contact radius defaults to 0.001 m and the collision search margin defaults to 0.05 m. Choose a margin large enough for expected displacement per step and at least twice the radius. The native stiffness and damping defaults govern contact response. libuipc accepts `device_id` and `workspace`; it creates an owned working directory below the supplied workspace or `~/.cache/unisim/libuipc` and removes it at close. Isaac Sim accepts `device_id`, `python` and `worker_timeout_s`.
 
-`DEFORMABLE_BACKEND_SPECS` lists the SDK-free identities. `get_deformable_capabilities(name)` returns feature declarations for volume, shell, host state, selected reset and the native material model. Pass `SemanticRequirements(profile="deformable", features=(...))` to either factory for SDK-free feature preflight. Different constitutive laws, solver tolerances and contact models produce different trajectories even for the same material parameters. The material declaration is approximate. Tensor aliases, vertex forces, articulated coupling, and render projections are currently outside this portable lifecycle.
+`DEFORMABLE_BACKEND_SPECS` lists the SDK-free identities. `get_deformable_capabilities(name)` returns feature declarations for volume, shell, host state, selected reset and the native material model. Pass `SemanticRequirements(profile="deformable", features=(...))` to either factory for SDK-free feature preflight. Different constitutive laws, solver tolerances and contact models produce different trajectories even for the same material parameters. The material declaration is approximate. The standalone libuipc CUDA FEM accessor additionally provides `get_deformable_state_tensor(name)` device-to-device snapshots and `set_deformable_nodal_force(name, forces, env_ids)` persistent host force writes. These are separate capabilities from coupled live tensor views and device force control. Portable deformable render projections remain unavailable.
 
 ## Verification
 
 `assert_deformable_backend_conformance(backend)` exercises named mesh ordering, state shapes, selected state writes, independent host snapshots, and reset isolation. The runtime-gated test `tests/adapters/test_deformable_backends.py` also exercises falling, deformation from nonuniform vertex velocity, and ground contact with the real solvers. Run that test in each optional runtime environment; the base suite exercises SDK-free contract validation and does not install engine SDKs. The Isaac Sim source integration and worker IPC are covered independently of the SDK. The real-solver test passed locally on an NVIDIA RTX 4090 with Newton 1.5.1, Isaac Sim 5.1.0 / IsaacLab 2.3.0, and pyuipc 1.0.1, including the Isaac clone-overlap isolation check.
+
+The runtime tests `tests/adapters/newton/test_coupled_deformables.py` and `tests/adapters/isaacsim/test_coupled_deformables.py` exercise a fixed-base articulated sliding plate against authored tetrahedral and triangle meshes in two environments, verify device publication addresses, selected nodal writes and combined resets, and measure articulated contact feedback. The Newton test covers eager stepping and native CUDA graph capture, persistent device nodal forces and sustained shell contact. The Isaac fixture verifies volume feedback and shell collision; the standalone libuipc test `tests/adapters/libuipc/test_deformable_runtime.py` verifies native CUDA snapshots, host force writes and two-way native affine/FEM contact.

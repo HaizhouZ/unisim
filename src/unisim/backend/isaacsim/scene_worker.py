@@ -19,6 +19,10 @@ from typing import Any, cast
 
 import numpy as np
 
+from unisim.backend.isaacsim.deformable_worker import (
+    author_deformable_meshes,
+    bind_deformable_meshes,
+)
 from unisim.backend.isaacsim.physx_solver import (
     PHYSX_SOLVER_AUTHORED_FIELDS,
     PhysxSolverConfig,
@@ -1816,6 +1820,9 @@ class SceneWorkerContext:
         self._cuda_maps: list[dict[str, Any]] = []
         self._cuda_sensor_specs: dict[str, dict[str, Any]] = {}
         self._cuda_origins: Any = None
+        self._deformable_sim_view: Any = None
+        self._deformable_views: dict[str, tuple[Any, Any, slice, Any]] = {}
+        self._deformable_origins: Any = None
         self._cuda_reset_sequence = 0
         self._tensor_cuda_ipc = False
         self._share_friction_materials = False
@@ -1913,6 +1920,9 @@ class SceneWorkerContext:
             metadata = self.renderer.init_sim(payload)
             self.adopt_initialized_context(self.renderer, metadata, payload)
             return cast(dict[str, Any], metadata)
+        meshes = payload.get("deformable_meshes", [])
+        if meshes and not payload.get("tensor_cuda_ipc"):
+            raise NotImplementedError("IsaacSim mapped deformables require the CUDA IPC profile")
         self.layout = validate_scene_payload(self.protocol, payload)
         self._tensor_cuda_ipc = bool(payload.get("tensor_cuda_ipc"))
         share_friction_materials = payload.get("share_friction_materials", False)
@@ -1980,6 +1990,11 @@ class SceneWorkerContext:
                 "enable_cameras": render_mode == "record",
                 "device": self.device,
                 "multi_gpu": False,
+                **(
+                    {"kit_args": "--/persistent/physics/enableDeformableBeta=true"}
+                    if meshes
+                    else {}
+                ),
             }
         ).app
         self.renderer.simulation_app = app
@@ -1995,6 +2010,10 @@ class SceneWorkerContext:
         from pxr import Sdf
 
         self.torch = torch
+        if meshes:
+            import carb
+
+            carb.settings.get_settings().set_bool("/persistent/physics/enableDeformableBeta", True)
         enable_extension("isaacsim.asset.importer.mjcf")
         self.gravity = np.asarray(payload["gravity"], dtype=np.float64)
         if self.gravity.shape != (3,) or not np.isfinite(self.gravity).all():
@@ -2364,6 +2383,10 @@ class SceneWorkerContext:
                 )
             )
         self._bind_fixed_anchors()
+        if meshes:
+            author_deformable_meshes(
+                self.sim.stage, meshes, self.env_paths, self.origins[:, None, :]
+            )
         if self.num_envs > 1:
             cloner.filter_collisions(
                 self.sim.cfg.physics_prim_path, "/World/collisions", self.env_paths
@@ -2379,6 +2402,22 @@ class SceneWorkerContext:
             )
         telemetry.mark("collision_offsets")
         self.sim.reset()
+        if meshes:
+            self._deformable_sim_view, views = bind_deformable_meshes(
+                meshes, self.env_paths, self.origins[:, None, :]
+            )
+            self._deformable_origins = torch.as_tensor(
+                self.origins[:, None, :], dtype=torch.float32, device=self.device
+            )
+            for mesh in meshes:
+                view, deformable_index, part = views[mesh["name"]]
+                self._deformable_views[mesh["name"]] = (
+                    view,
+                    torch.as_tensor(deformable_index, dtype=torch.long, device=self.device),
+                    part,
+                    torch.as_tensor(mesh["vertices"], dtype=torch.float32, device=self.device),
+                )
+            self._write_deformable_rows(torch.arange(self.num_envs, device=self.device))
         for entity, asset in zip(self.layout.entities, self.assets):
             asset.update(self.sim_dt)
         for sensor, record in zip(self.contact_sensors, self.contact_force_sensors):
@@ -2868,6 +2907,12 @@ class SceneWorkerContext:
                 )
                 if tuple(view.shape) != expected[name]:
                     raise RuntimeError(f"IsaacSim CUDA arena {name} shape mismatch")
+            expected_nodes = sum(
+                part.stop - part.start
+                for _, _, part, _ in getattr(self, "_deformable_views", {}).values()
+            )
+            if arena.layout.nnode != expected_nodes:
+                raise ValueError("IsaacSim CUDA arena nodal count differs from the scene")
             self._cuda_reset_sequence = 0
             self._cuda_maps = []
             for entity, asset, mapping in zip(self.layout.entities, self.assets, self.maps):
@@ -3104,6 +3149,76 @@ class SceneWorkerContext:
                     joint_ids=mapping["controls"],
                 )
 
+    def _write_deformable_rows(self, rows: Any, name: str | None = None) -> None:
+        """Write either declared rest state or an explicitly staged CUDA mesh."""
+        views = getattr(self, "_deformable_views", {})
+        if not views:
+            return
+        for mesh_name, (view, index, part, rest) in views.items():
+            if name is not None and name != mesh_name:
+                continue
+            native_rows = index.index_select(0, rows)
+            indices = native_rows.to(dtype=self.torch.int32)
+            origins = self._deformable_origins.index_select(0, rows)
+            positions = view.get_simulation_nodal_positions().clone()
+            velocities = view.get_simulation_nodal_velocities().clone()
+            if name is None:
+                positions[native_rows] = rest[None] + origins
+                velocities[native_rows] = 0.0
+            else:
+                arena = self._cuda_ipc
+                assert arena is not None
+                count = int(rows.shape[0])
+                positions[native_rows] = arena.reset_nodal_positions[:count, part] + origins
+                velocities[native_rows] = arena.reset_nodal_velocities[:count, part]
+            view.set_simulation_nodal_positions(positions, indices)
+            view.set_simulation_nodal_velocities(velocities, indices)
+
+    def _publish_cuda_deformables(self, rows: Any | None = None) -> None:
+        arena = self._cuda_ipc
+        for view, index, part, _rest in getattr(self, "_deformable_views", {}).values():
+            assert arena is not None
+            if rows is None:
+                arena.nodal_positions[:, part] = (
+                    view.get_simulation_nodal_positions().index_select(0, index)
+                    - self._deformable_origins
+                )
+                arena.nodal_velocities[:, part] = (
+                    view.get_simulation_nodal_velocities().index_select(0, index)
+                )
+            else:
+                native_rows = index.index_select(0, rows)
+                arena.nodal_positions[rows, part] = (
+                    view.get_simulation_nodal_positions().index_select(0, native_rows)
+                    - self._deformable_origins.index_select(0, rows)
+                )
+                arena.nodal_velocities[rows, part] = (
+                    view.get_simulation_nodal_velocities().index_select(0, native_rows)
+                )
+
+    def deformable_cuda_ipc(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Apply an explicit deformable-only state commit through the reset event."""
+        arena = self._cuda_ipc
+        if self.faulted or arena is None:
+            raise RuntimeError("IsaacSim CUDA IPC deformable scene is unavailable")
+        if not isinstance(payload, dict) or set(payload) != {"count", "name"}:
+            raise ValueError("invalid deformable CUDA IPC payload")
+        count, name = payload["count"], payload["name"]
+        if isinstance(count, bool) or not isinstance(count, int) or not 0 < count <= self.num_envs:
+            raise ValueError("invalid deformable CUDA IPC row count")
+        if not self._deformable_views or name is not None and name not in self._deformable_views:
+            raise ValueError("unknown deformable CUDA IPC mesh")
+        arena.wait_reset()
+        try:
+            rows = arena.reset_env_indices[:count]
+            self._write_deformable_rows(rows, name)
+            self._publish_cuda_deformables(rows)
+            arena.record_state()
+        except Exception:
+            self.faulted = True
+            raise
+        return {}
+
     def _publish_cuda_state(self, selected_rows: Any | None = None) -> None:
         """Project native IsaacLab state directly into canonical CUDA views."""
         arena = self._cuda_ipc
@@ -3148,6 +3263,7 @@ class SceneWorkerContext:
                     arena.qvel[selected_rows[:, None], mapping["joint_qvel_columns"]] = velocities
         self._publish_cuda_body_state(selected_rows)
         self._publish_cuda_scalar_sensors(selected_rows)
+        self._publish_cuda_deformables(selected_rows)
         arena.record_state()
         # The pipe READY reply is a worker-health/lifecycle acknowledgement,
         # not a data barrier.  This event carries the asynchronous D2D
@@ -3164,6 +3280,7 @@ class SceneWorkerContext:
         arena.qvel.index_copy_(0, rows, qvel)
         self._publish_cuda_body_state(rows)
         self._publish_cuda_scalar_sensors(rows)
+        self._publish_cuda_deformables(rows)
         arena.record_state()
 
     def _apply_cuda_reset_properties(self, rows: Any, count: int, terms: tuple[str, ...]) -> None:
@@ -3250,6 +3367,7 @@ class SceneWorkerContext:
                 asset.reset(native_rows)
             for asset in self.assets:
                 asset.update(self.sim_dt)
+            self._write_deformable_rows(rows)
             self._cuda_reset_sequence = sequence
             property_started = time.perf_counter()
             if payload.get("has_randomization"):
@@ -4270,6 +4388,9 @@ class SceneWorkerContext:
     def shutdown(self) -> None:
         cuda_ipc, self._cuda_ipc = self._cuda_ipc, None
         self._cuda_maps = []
+        getattr(self, "_deformable_views", {}).clear()
+        self._deformable_sim_view = None
+        self._deformable_origins = None
         if cuda_ipc is not None:
             try:
                 cuda_ipc.close()

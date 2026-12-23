@@ -45,6 +45,8 @@ from unisim.backend.playback import (
     run_offline_snapshot_playback,
     validate_offline_visual_model,
 )
+from unisim.capabilities.declarations import CapabilityReport
+from unisim.capabilities.deformables import get_deformable_capabilities
 from unisim.dr.types import (
     RESET_TERM_BODY_INERTIA,
     RESET_TERM_KD,
@@ -55,6 +57,7 @@ from unisim.dr.types import (
     validate_tensor_reset_payload,
 )
 from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.deformables import _positive
 from unisim.scene.entities import SceneResetRequest
 from unisim.scene.entity_state import (
     entity_state_snapshot,
@@ -69,6 +72,7 @@ from unisim.utils.math import (
 )
 
 from .capacity import calibrate_capacity, validate_capacity_limits
+from .coupled_deformable import CoupledDeformables
 from .dependencies import (
     load_newton_dependencies,
     newton_render_dependencies_available,
@@ -204,6 +208,9 @@ class NewtonBackend(SimBackend):
         capacity_check_steps: int = 1,
         use_cuda_graph: bool = False,
         deferred_contact_publication: bool = False,
+        deformable_iterations: int = 10,
+        deformable_contact_radius: float = 0.001,
+        deformable_contact_margin: float = 0.05,
         **unexpected_kwargs: Any,
     ) -> None:
         require_scene_composition_support(scene, "newton")
@@ -254,6 +261,23 @@ class NewtonBackend(SimBackend):
         self._num_envs = num_envs
         self._sim_dt = float(sim_dt)
         self._device = str(resolved)
+        self._coupled_deformables: CoupledDeformables | None = None
+        if scene.deformable_meshes:
+            iterations = self._capacity(deformable_iterations, "deformable_iterations", 10)
+            radius = _positive(deformable_contact_radius, "deformable_contact_radius")
+            margin = _positive(deformable_contact_margin, "deformable_contact_margin")
+            if margin < 2 * radius:
+                raise ValueError("deformable_contact_margin must cover twice contact radius")
+            self._coupled_deformables = CoupledDeformables(
+                scene.deformable_meshes,
+                num_envs,
+                self._deps.newton,
+                self._deps.warp,
+                self._device,
+                iterations=iterations,
+                radius=radius,
+                margin=margin,
+            )
         self._composed_scene: Any = None
         self._entity_layout: CompiledSceneLayout | None = None
         self._variant_metadata: tuple[Any, ...] | None = None
@@ -506,6 +530,9 @@ class NewtonBackend(SimBackend):
                 has_authored_floor = all(
                     _prepare_newton_render_floor(item, newton) for item in source_builders
                 )
+                if self._coupled_deformables is not None:
+                    for source in source_builders:
+                        self._coupled_deformables.augment_template(source)
                 builder = build_assigned_world_builder(
                     newton,
                     source_builders,
@@ -521,10 +548,14 @@ class NewtonBackend(SimBackend):
                     metadata=self._metadata,
                 )
                 has_authored_floor = _prepare_newton_render_floor(template, newton)
+                if self._coupled_deformables is not None:
+                    self._coupled_deformables.augment_template(template)
                 builder = newton.ModelBuilder()
                 builder.replicate(template, self._num_envs)
             if not has_authored_floor:
                 _add_newton_render_floor(builder)
+            if self._coupled_deformables is not None:
+                builder.color(include_bending=True)
             self._model = builder.finalize(device=self._device)
         finally:
             newton.use_coord_layout_targets = previous_layout
@@ -546,17 +577,24 @@ class NewtonBackend(SimBackend):
             audit_newton_model(self._model, self._metadata, self._num_envs)
         if self._portable_mode:
             self._assign_portable_model_defaults()
-        self._solver = newton.solvers.SolverMuJoCo(
-            self._model,
-            separate_worlds=True,
-            nconmax=self._nconmax,
-            njmax=self._njmax,
-            solver="newton",
-            integrator="implicitfast",
-            use_mujoco_cpu=False,
-            use_mujoco_contacts=True,
-            update_data_interval=1,
-        )
+
+        def create_rigid_solver(model: Any) -> Any:
+            return newton.solvers.SolverMuJoCo(
+                model,
+                separate_worlds=True,
+                nconmax=self._nconmax,
+                njmax=self._njmax,
+                solver="newton",
+                integrator="implicitfast",
+                use_mujoco_cpu=False,
+                use_mujoco_contacts=True,
+                update_data_interval=1,
+            )
+
+        if self._coupled_deformables is None:
+            self._solver = create_rigid_solver(self._model)
+        else:
+            self._solver = self._coupled_deformables.create_solver(self._model, create_rigid_solver)
         actual_nconmax = int(self._solver.mjw_data.naconmax)
         actual_njmax = int(self._solver.mjw_data.njmax)
         if actual_nconmax < self._nconmax or actual_njmax < self._njmax:
@@ -616,7 +654,9 @@ class NewtonBackend(SimBackend):
         )
         self._state = self._model.state()
         self._state_out = self._model.state()
-        self._solver.reset(self._state)
+        if self._coupled_deformables is not None:
+            self._coupled_deformables.bind_state(self._state, self._state_out)
+        self._reset_native_solver()
         newton.eval_fk(self._model, self._state.joint_q, self._state.joint_qd, self._state)
         self._refresh_host_cache()
         if self._use_cuda_graph:
@@ -736,23 +776,11 @@ class NewtonBackend(SimBackend):
                     with self._deps.warp.ScopedCapture() as capture_ab:
                         state_a.clear_forces()
                         self._deps.warp.copy(state_a.body_f, self._tensor_body_f_inject)
-                        self._solver.step(
-                            state_a,
-                            state_b,
-                            self._control,
-                            self._contacts,
-                            self._sim_dt,
-                        )
+                        self._solve_step(state_a, state_b, capturing=True)
                     with self._deps.warp.ScopedCapture() as capture_ba:
                         state_b.clear_forces()
                         self._deps.warp.copy(state_b.body_f, self._tensor_body_f_inject)
-                        self._solver.step(
-                            state_b,
-                            state_a,
-                            self._control,
-                            self._contacts,
-                            self._sim_dt,
-                        )
+                        self._solve_step(state_b, state_a, capturing=True)
             finally:
                 if gc_enabled:
                     gc.enable()
@@ -774,7 +802,7 @@ class NewtonBackend(SimBackend):
 
         # Warmup advanced the simulation. Restore the explicit initial state
         # without replacing either State object, so captured pointers stay valid.
-        self._solver.reset(self._state)
+        self._reset_native_solver()
         self._deps.newton.eval_fk(
             self._model, self._state.joint_q, self._state.joint_qd, self._state
         )
@@ -843,8 +871,39 @@ class NewtonBackend(SimBackend):
         self._state.clear_forces()
         if self._tensor_body_f_armed:
             self._deps.warp.copy(self._state.body_f, self._tensor_body_f_inject)
-        self._solver.step(self._state, self._state_out, self._control, self._contacts, self._sim_dt)
+        self._solve_step(self._state, self._state_out)
         self._state, self._state_out = self._state_out, self._state
+
+    def _solve_step(self, state: Any, state_out: Any, *, capturing: bool = False) -> None:
+        coupled = self._coupled_deformables
+        if coupled is None:
+            self._solver.step(state, state_out, self._control, self._contacts, self._sim_dt)
+        else:
+            try:
+                coupled.step(state, state_out, self._control, self._sim_dt)
+            except BaseException:
+                if not capturing:
+                    self._entity_faulted = True
+                raise
+
+    def _reset_native_solver(
+        self, mask: Any = None, flags: int | None = None, *, rows: Any = None
+    ) -> None:
+        coupled = self._coupled_deformables
+        if coupled is None:
+            self._solver.reset(self._state, world_mask=mask, flags=flags)
+            return
+        try:
+            if rows is not None:
+                import torch
+
+                rows = torch.as_tensor(rows, device=self._tensor_device())
+                coupled.restore_rows(rows)
+                torch.cuda.current_stream(self._tensor_device()).synchronize()
+            coupled.reset(self._state, world_mask=mask, flags=flags)
+        except BaseException:
+            self._entity_faulted = True
+            raise
 
     def _tensor_device(self, requested: Any = None) -> Any:
         import torch
@@ -1580,19 +1639,13 @@ class NewtonBackend(SimBackend):
             address, dim = self._sensor_slots[plan.name]
             out = self._sensor_cache[:, address : address + dim]
             body_quat = self._body_quat_cache[:, body_id]
-            site_quat = np_quat_mul(
-                body_quat, np.broadcast_to(plan.site_quat, body_quat.shape)
-            )
-            offset_w = np_quat_apply(
-                body_quat, np.broadcast_to(plan.site_pos, (self._num_envs, 3))
-            )
+            site_quat = np_quat_mul(body_quat, np.broadcast_to(plan.site_quat, body_quat.shape))
+            offset_w = np_quat_apply(body_quat, np.broadcast_to(plan.site_pos, (self._num_envs, 3)))
             site_velocity = self._body_lin_vel_cache[:, body_id] + np.cross(
                 self._body_ang_vel_cache[:, body_id], offset_w
             )
             if plan.kind == "gyro":
-                out[...] = np_quat_apply_inverse(
-                    site_quat, self._body_ang_vel_cache[:, body_id]
-                )
+                out[...] = np_quat_apply_inverse(site_quat, self._body_ang_vel_cache[:, body_id])
             elif plan.kind == "velocimeter":
                 out[...] = np_quat_apply_inverse(site_quat, site_velocity)
             elif plan.kind == "framepos":
@@ -1600,9 +1653,7 @@ class NewtonBackend(SimBackend):
             elif plan.kind == "framequat":
                 out[...] = site_quat
             elif plan.kind == "framezaxis":
-                out[...] = np_quat_apply(
-                    site_quat, np.broadcast_to(_WORLD_Z, (self._num_envs, 3))
-                )
+                out[...] = np_quat_apply(site_quat, np.broadcast_to(_WORLD_Z, (self._num_envs, 3)))
             elif plan.kind == "accelerometer":
                 previous = self._previous_site_velocity.get(plan.name)
                 acceleration = np.zeros_like(site_velocity)
@@ -2019,6 +2070,102 @@ class NewtonBackend(SimBackend):
     def get_tensor_execution(self) -> TensorExecution:
         return TensorExecution.DEVICE_RESIDENT
 
+    def get_deformable_names(self) -> tuple[str, ...]:
+        coupled = self._coupled_deformables
+        return () if coupled is None else tuple(mesh.name for mesh in coupled.meshes)
+
+    def get_deformable_capabilities(self) -> CapabilityReport:
+        if self._coupled_deformables is None:
+            return super().get_deformable_capabilities()
+        return get_deformable_capabilities(self.backend_type, profile="coupled")
+
+    def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
+        self._require_state("deformable state views")
+        coupled = self._coupled_deformables
+        if coupled is None:
+            return super().get_deformable_views(name, device)
+        self._tensor_device(device)
+        return coupled.get_views(name)
+
+    def _deformable_reset_indices(self, env_indices: Any) -> Any:
+        import torch
+
+        device = self._tensor_device()
+        if env_indices is None:
+            return torch.arange(self._num_envs, dtype=torch.int64, device=device)
+        if not isinstance(env_indices, torch.Tensor) or env_indices.device != device:
+            raise TypeError(f"Newton deformable indices must be a tensor on {device}")
+        if env_indices.ndim != 1 or not env_indices.is_contiguous():
+            raise ValueError("Newton deformable indices must be contiguous and one-dimensional")
+        if env_indices.dtype == torch.bool:
+            if tuple(env_indices.shape) != (self._num_envs,):
+                raise ValueError("Newton deformable mask must match num_envs")
+            return env_indices.nonzero().flatten()
+        if env_indices.dtype != torch.int64:
+            raise TypeError("Newton deformable indices must be int64 or bool")
+        if env_indices.numel():
+            self._validate_torch_reset_rows(env_indices)
+        return env_indices
+
+    def _reset_coupled_history(self, rows: Any) -> None:
+        import torch
+
+        mask = torch.zeros(self._num_envs + 1, dtype=torch.bool, device=self._tensor_device())
+        mask[rows] = True
+        torch.cuda.current_stream(self._tensor_device()).synchronize()
+        self._reset_native_solver(self._deps.warp.from_torch(mask), flags=0)
+        self._deps.warp.synchronize_device(self._device)
+
+    def set_deformable_state_tensor(
+        self, name: str, env_indices: Any, positions: Any, velocities: Any
+    ) -> None:
+        self._require_state("deformable tensor state commit")
+        coupled = self._coupled_deformables
+        if coupled is None:
+            super().set_deformable_state_tensor(name, env_indices, positions, velocities)
+            return
+        rows = self._deformable_reset_indices(env_indices)
+        views = coupled.get_views(name)
+        expected = (int(rows.numel()), int(views["positions"].shape[1]), 3)
+        self._validate_generalized_force_tensor(positions, expected, "nodal positions")
+        self._validate_generalized_force_tensor(velocities, expected, "nodal velocities")
+        if rows.numel():
+            try:
+                coupled.write_rows(name, rows, positions, velocities)
+                self._reset_coupled_history(rows)
+            except BaseException:
+                self._entity_faulted = True
+                raise
+
+    def set_deformable_force_tensor(self, name: str, forces: Any) -> None:
+        import torch
+
+        self._require_state("deformable tensor force")
+        coupled = self._coupled_deformables
+        if coupled is None:
+            super().set_deformable_force_tensor(name, forces)
+            return
+        target = coupled.forces[name]
+        self._validate_generalized_force_tensor(forces, tuple(target.shape), "nodal force")
+        with torch.no_grad():
+            target.copy_(forces)
+        torch.cuda.current_stream(self._tensor_device()).synchronize()
+
+    def reset_deformables_tensor(self, env_indices: Any | None = None) -> None:
+        self._require_state("deformable tensor reset")
+        coupled = self._coupled_deformables
+        if coupled is None:
+            super().reset_deformables_tensor(env_indices)
+            return
+        rows = self._deformable_reset_indices(env_indices)
+        if rows.numel():
+            try:
+                coupled.restore_rows(rows)
+                self._reset_coupled_history(rows)
+            except BaseException:
+                self._entity_faulted = True
+                raise
+
     def get_tensor_capabilities(self) -> TensorLifecycleCapabilities:
         return TensorLifecycleCapabilities(
             execution=TensorExecution.DEVICE_RESIDENT,
@@ -2288,8 +2435,7 @@ class NewtonBackend(SimBackend):
             self._tensor_rebuild_body_pair_contact_index()
             self._tensor_contacts_stale = True
         if not self._deferred_contact_publication and (
-            self._tensor_contacts_allow_decode
-            and (self._tensor_contacts_stale or newly_bound)
+            self._tensor_contacts_allow_decode and (self._tensor_contacts_stale or newly_bound)
         ):
             self._tensor_refresh_contact_views()
         elif not newly_bound:
@@ -2934,9 +3080,7 @@ class NewtonBackend(SimBackend):
         count = torch.zeros((self._num_envs,), dtype=torch.int32, device=device)
         position = torch.zeros((self._num_envs, 3), dtype=torch.float32, device=device)
         force = torch.zeros_like(position)
-        count.index_add_(
-            0, matched_world, torch.ones_like(matched_world, dtype=torch.int32)
-        )
+        count.index_add_(0, matched_world, torch.ones_like(matched_world, dtype=torch.int32))
         position.index_add_(0, matched_world, first_body_position[matched])
         force.index_add_(0, matched_world, force0[matched] * direction[matched])
         position = position / count.clamp_min(1).to(dtype=position.dtype)[:, None]
@@ -3396,7 +3540,9 @@ class NewtonBackend(SimBackend):
             self._deps.newton.eval_fk(
                 self._model, self._state.joint_q, self._state.joint_qd, self._state
             )
-            self._solver.reset(self._state, self._deps.warp.from_torch(solver_mask), flags=0)
+            self._reset_native_solver(
+                self._deps.warp.from_torch(solver_mask), flags=0, rows=env_indices
+            )
             self._publish_tensor_reset(full_qpos, full_qvel, env_indices)
         return {
             "timing": {
@@ -3542,7 +3688,8 @@ class NewtonBackend(SimBackend):
             raw_qpos[:, 3:7].copy_(raw_quat.index_select(1, self._tensor_raw_quat_indices))
             omega_world = tensor_math.quat_apply(qpos[:, 3:7], qvel[:, 3:6])
             if self._portable_mode:
-                offset_w = tensor_math.quat_apply(qpos[:, 3:7],
+                offset_w = tensor_math.quat_apply(
+                    qpos[:, 3:7],
                     self._tensor_body_ipos[env_indices, self._base_body_id],
                 )
             else:
@@ -3718,7 +3865,7 @@ class NewtonBackend(SimBackend):
             dtype=self._deps.warp.bool,
             device=self._device,
         )
-        self._solver.reset(self._state, warp_mask, flags=0)
+        self._reset_native_solver(warp_mask, flags=0, rows=rows if entity_names is None else None)
         self._upload_control_state()
 
     def _commit_portable_tensor_reset(self, env_indices: Any, qpos: Any, qvel: Any) -> None:
@@ -3817,7 +3964,7 @@ class NewtonBackend(SimBackend):
                 )
             if q_columns.numel() or v_columns.numel():
                 runtime.view.eval_fk(self._state, mask=warp_mask)
-        self._solver.reset(self._state, warp.from_torch(solver_mask), flags=0)
+        self._reset_native_solver(warp.from_torch(solver_mask), flags=0, rows=env_indices)
         # Tensor resets preserve the device control state, matching the
         # single-articulation tensor path, so no control upload happens here.
         self._publish_tensor_reset(full_qpos, full_qvel, env_indices)
@@ -3918,7 +4065,7 @@ class NewtonBackend(SimBackend):
         # flags=0 clears MuJoCo's persistent solver buffers without reverting
         # joint_q/joint_qd to model defaults. update_data_interval=1 performs
         # the subsequent public state-to-MJWarp synchronization on step.
-        self._solver.reset(self._state, warp_mask, flags=0)
+        self._reset_native_solver(warp_mask, flags=0, rows=rows)
         upload_ms = (time.perf_counter() - t0) * 1000.0
         t0 = time.perf_counter()
         self._refresh_host_cache(refresh_contacts=False)

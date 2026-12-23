@@ -8,10 +8,48 @@ from typing import Any
 import numpy as np
 
 from unisim.backend.deformable import DeformableBackend, DeformableState
-from unisim.scene.deformables import DeformableSceneCfg, _positive
+from unisim.scene.deformables import DeformableMesh, DeformableSceneCfg, _positive
 
 from .dependencies import load_newton_dependencies
 from .runtime import get_bound_newton_process_device
+
+
+def add_deformable_mesh(builder: Any, wp: Any, mesh: DeformableMesh, radius: float) -> None:
+    """Author one portable mesh using the native material and connectivity mapping."""
+    start = builder.particle_count
+    mu, lam = mesh.lame_parameters
+    arguments = dict(
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        scale=1.0,
+        vertices=mesh.vertices.tolist(),
+        indices=mesh.elements.ravel().tolist(),
+        label=mesh.name,
+        particle_radius=radius,
+    )
+    if mesh.is_volume:
+        builder.add_soft_mesh(
+            **arguments,
+            density=mesh.density,
+            k_mu=mu,
+            k_lambda=lam,
+        )
+    else:
+        assert mesh.thickness is not None
+        # Plane-stress membrane moduli integrated through thickness.
+        thickness = mesh.thickness
+        plane_lambda = mesh.youngs_modulus * mesh.poisson_ratio / (1 - mesh.poisson_ratio**2)
+        builder.add_cloth_mesh(
+            **arguments,
+            density=mesh.density * thickness,
+            tri_ke=mu * thickness,
+            tri_ka=plane_lambda * thickness,
+            edge_ke=mesh.youngs_modulus * thickness**3 / (12 * (1 - mesh.poisson_ratio**2)),
+        )
+    end = builder.particle_count
+    if end - start != len(mesh.vertices):
+        raise RuntimeError(f"Newton changed the vertex count of {mesh.name!r}")
 
 
 class NewtonDeformableBackend(DeformableBackend):
@@ -51,43 +89,8 @@ class NewtonDeformableBackend(DeformableBackend):
             builder.begin_world(label=f"env_{row}")
             for mesh in scene.meshes:
                 start = builder.particle_count
-                mu, lam = mesh.lame_parameters
-                arguments = dict(
-                    pos=wp.vec3(0.0),
-                    rot=wp.quat_identity(),
-                    vel=wp.vec3(0.0),
-                    scale=1.0,
-                    vertices=mesh.vertices.tolist(),
-                    indices=mesh.elements.ravel().tolist(),
-                    label=mesh.name,
-                    particle_radius=radius,
-                )
-                if mesh.is_volume:
-                    builder.add_soft_mesh(
-                        **arguments,
-                        density=mesh.density,
-                        k_mu=mu,
-                        k_lambda=lam,
-                    )
-                else:
-                    assert mesh.thickness is not None
-                    # Plane-stress membrane moduli integrated through thickness.
-                    thickness = mesh.thickness
-                    plane_lambda = (
-                        mesh.youngs_modulus * mesh.poisson_ratio / (1 - mesh.poisson_ratio**2)
-                    )
-                    builder.add_cloth_mesh(
-                        **arguments,
-                        density=mesh.density * thickness,
-                        tri_ke=mu * thickness,
-                        tri_ka=plane_lambda * thickness,
-                        edge_ke=mesh.youngs_modulus
-                        * thickness**3
-                        / (12 * (1 - mesh.poisson_ratio**2)),
-                    )
+                add_deformable_mesh(builder, wp, mesh, radius)
                 end = builder.particle_count
-                if end - start != len(mesh.vertices):
-                    raise RuntimeError(f"Newton changed the vertex count of {mesh.name!r}")
                 indices[mesh.name].append(np.arange(start, end, dtype=np.int64))
             builder.end_world()
         builder.color(include_bending=True)

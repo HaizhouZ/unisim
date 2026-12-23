@@ -144,6 +144,11 @@ def create_backend(
         declaration = CapabilityReport(CapabilityScope("fake", semantic_requirements.profile))
     else:
         declaration = get_adapter_capabilities(backend_type, profile=semantic_requirements.profile)
+    if isinstance(scene, SceneCfg) and scene.deformable_meshes:
+        coupled = get_deformable_capabilities(backend_type, profile="coupled")
+        declaration = replace(
+            declaration, declarations=(*declaration.declarations, *coupled.declarations)
+        )
     # These keys are aggregated from the existing instance capabilities, never
     # duplicated in the static inventory. Check them as soon as the instance exists.
     static_features = tuple(

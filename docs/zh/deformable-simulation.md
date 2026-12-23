@@ -2,7 +2,7 @@
 
 [English](../en/deformable-simulation.md) | [中文](deformable-simulation.md)
 
-UniSim 为 Newton VBD、Isaac Sim PhysX 和 libuipc 提供有限元网格场景契约。通过 `create_deformable_backend()` 创建软体场景，或将 `DeformableSceneCfg` 传入标准 `create_backend()` 工厂。两者均返回 `DeformableBackend` 契约。当前可移植有限元契约尚不支持关节体与软体耦合场景。
+UniSim 为 Newton VBD、Isaac Sim PhysX 和 libuipc 提供有限元网格场景契约。通过 `create_deformable_backend()` 创建独立软体场景，或将 `DeformableSceneCfg` 传入标准 `create_backend()` 工厂。两者均返回 `DeformableBackend` 契约。使用 `SceneCfg.deformable_meshes` 和现有 `SimBackend` 生命周期，在支持的刚柔耦合配置中同时仿真软体网格和关节机器人。
 
 ## 构建和推进场景
 
@@ -31,6 +31,47 @@ with create_deformable_backend("newton", scene, num_envs=2, sim_dt=0.01, device=
 
 `set_deformable_state({name: DeformableState(positions, velocities)}, env_ids)` 按选择器给出的顺序写入指定环境。省略 `env_ids` 表示所有环境。多个对象的写入在提交给引擎前全部验证；原生提交过程中失败会将后端置为故障状态。`reset(env_ids)` 将所有已声明网格恢复到静止位置，并将节点速度置零。成功重置后可直接读取权威状态，无需额外的物理步进。
 
+## 刚柔耦合训练场景
+
+按原有方式声明刚体来源，在 `entity_assets` 中指定固定或浮动基座关节体，并向场景添加具名网格。以下示例复用上述 `solid` 网格。
+
+```python
+import torch
+from unisim import create_backend
+from unisim.dr.types import ModelSourceDescriptor
+from unisim.scene import SceneCfg
+from unisim.scene.entities import SceneEntitySpec
+
+scene = SceneCfg(
+    entity_assets=(SceneEntitySpec(
+        "robot", ModelSourceDescriptor("robot.xml"), root_mode="fixed"
+    ),),
+    deformable_meshes=(solid,),
+)
+sim = create_backend("newton", scene, 32, 0.002, newton_device="cuda:0")
+nodes = sim.get_deformable_views("solid")
+rigid = sim.get_state_views()
+forces = torch.zeros_like(nodes["positions"]).contiguous()
+forces[0, :, 2] = 0.1
+sim.set_deformable_force_tensor("solid", forces)
+ctrl = torch.zeros((sim.num_envs, sim.num_actuators), device=forces.device)
+sim.step_tensor(ctrl)
+sim.set_deformable_force_tensor("solid", torch.zeros_like(forces))
+rows = torch.tensor([0], device=forces.device)
+sim.set_state_tensor(rows, rigid["qpos"][rows], rigid["qvel"][rows])
+sim.close()
+```
+
+`get_deformable_names()` 返回声明的网格名称，`get_deformable_views(name)` 返回地址稳定、逻辑只读的 Torch 节点状态视图 `positions` 和 `velocities`，形状均为 `(num_envs, num_vertices, 3)`，使用环境局部世界坐标。步进和重置后地址保持稳定。`set_deformable_state_tensor(name, env_indices, positions, velocities)` 按选择器顺序提交选定行。`reset_deformables_tensor(env_indices)` 恢复静止位置与零速度，同时保留刚体位置和速度。常规刚体选行状态提交（包括 packed mask reset）在同一生命周期中重置对应的软体行。`set_deformable_force_tensor(name, forces)` 提供以牛顿为单位的持久世界坐标节点力，在每个子步生效，且重置后持续生效，直到被覆盖。
+
+| 刚柔耦合运行时 | 刚柔接触 | 设备状态 | 设备节点力 |
+|---|---|---|---|
+| Newton 1.5.1 | SolverMuJoCo 与 SolverVBD 原生实验性滞后冲量 proxy；已验证体积软体冲量及薄壳持续载荷反馈 | 原生耦合父模型数组的 Torch 别名 | 支持 |
+| Isaac Sim 5.1 | PhysX beta mapped entity 场景；已验证体积软体反作用和薄壳接触，平板测试中未观察到薄壳反作用 | 地址稳定的 CUDA IPC 张量，通过 PhysX 设备到设备复制发布 | 已安装的软体 Tensor API 不提供 |
+| libuipc 1.0.1 | 已独立验证原生 affine/FEM 接触，适配器暂不支持可移植关节体 `SceneCfg` | 通过 FEM accessor 提供独立场景设备到设备快照 | 仅独立场景主机节点力 |
+
+Newton 复用现有适配器的刚体导入、驱动控制、packed reset 和刚体状态视图。proxy 求解器使用原生滞后反馈，且子求解器内部具有独立状态；瞬时冲击和薄壳可能需要更小的时间步或适当的接触参数。刚柔耦合 Newton 接受 `deformable_iterations`、`deformable_contact_radius` 和 `deformable_contact_margin`。Isaac 要求 `entity_assets`，并通过工厂设置 `isaacsim_tensor_cuda_ipc=True`，使用 5.1 worker。`get_deformable_capabilities(engine, profile="coupled")` 声明可移植配置，`sim.get_deformable_capabilities()` 报告实例能力。任务需要时协商 `deformable.state.alias`、`deformable.force.tensor`，以及分别声明的 `deformable.articulation.volume_feedback` 和 `deformable.articulation.surface_feedback`。
+
 ## 运行时配置
 
 | 运行时 | 配置 | 仿真和数据通道 |
@@ -41,8 +82,10 @@ with create_deformable_backend("newton", scene, num_envs=2, sim_dt=0.01, device=
 
 Newton 的软体工厂支持 `iterations`、`contact_radius` 和 `contact_margin`。默认接触半径为 0.001 米，碰撞搜索余量为 0.05 米。应根据每步预期位移选择余量，且余量至少是半径的两倍。接触响应使用原生刚度和阻尼默认值。libuipc 支持 `device_id` 和 `workspace`，会在指定目录或 `~/.cache/unisim/libuipc` 下创建独占工作目录，在关闭时清理。Isaac Sim 支持 `device_id`、`python` 和 `worker_timeout_s`。
 
-`DEFORMABLE_BACKEND_SPECS` 列出无需 SDK 的后端标识。`get_deformable_capabilities(name)` 返回体积、薄壳、主机状态、选定环境重置和原生材料模型的能力声明。两个工厂均可传入 `SemanticRequirements(profile="deformable", features=(...))` 进行无需 SDK 的能力预检查。不同的本构模型、求解器容差和接触模型即使使用相同的材料参数，也可能产生不同的轨迹。材料语义声明为近似支持。设备张量别名、节点力、关节体耦合和渲染投影当前不在此可移植生命周期范围内。
+`DEFORMABLE_BACKEND_SPECS` 列出无需 SDK 的后端标识。`get_deformable_capabilities(name)` 返回体积、薄壳、主机状态、选定环境重置和原生材料模型的能力声明。两个工厂均可传入 `SemanticRequirements(profile="deformable", features=(...))` 进行无需 SDK 的能力预检查。不同的本构模型、求解器容差和接触模型即使使用相同的材料参数，也可能产生不同的轨迹。材料语义声明为近似支持。独立 libuipc CUDA FEM accessor 还提供 `get_deformable_state_tensor(name)` 设备到设备快照，以及 `set_deformable_nodal_force(name, forces, env_ids)` 持久主机节点力写入。这些能力分别独立于刚柔耦合实时张量视图与设备端力控制。暂不提供可移植软体渲染投影。
 
 ## 验证
 
 `assert_deformable_backend_conformance(backend)` 验证具名网格顺序、状态形状、选定状态写入、独立主机快照和重置隔离。按运行时启用的测试 `tests/adapters/test_deformable_backends.py` 还通过真实求解器验证下落、非均匀节点速度产生的形变及地面接触。请在各个可选运行时环境执行该测试；基础测试套件覆盖无需 SDK 的契约验证，不会安装引擎 SDK。Isaac Sim 源码接入和 worker IPC 可独立于 SDK 测试。真实求解器测试已在本地 NVIDIA RTX 4090 上通过，使用 Newton 1.5.1、Isaac Sim 5.1.0 / IsaacLab 2.3.0 和 pyuipc 1.0.1，包含 Isaac 环境物理重叠时的碰撞隔离检查。
+
+运行时测试 `tests/adapters/newton/test_coupled_deformables.py` 和 `tests/adapters/isaacsim/test_coupled_deformables.py` 在两个环境中验证固定基座滑动关节平板与声明的四面体和三角网格接触，检查设备发布地址、选行节点写入与联合重置，并测量关节体接触反馈。Newton 测试覆盖常规步进、原生 CUDA Graph capture、持久设备节点力及薄壳持续接触载荷。Isaac 测试验证体积软体反作用与薄壳碰撞；独立 libuipc 测试 `tests/adapters/libuipc/test_deformable_runtime.py` 验证原生 CUDA 快照、主机力写入及双向原生 affine/FEM 接触。

@@ -299,6 +299,8 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
         }
         return replace(report, declarations=tuple(unknown.values()))
     declarations = {item.feature: item for item in (*report.declarations, *perception.declarations)}
+    deformable = backend.get_deformable_capabilities()
+    declarations.update((item.feature, item) for item in deformable.declarations)
     tensor = backend.get_tensor_capabilities()
     dr = backend.get_dr_capabilities()
     play = backend.get_play_capabilities()

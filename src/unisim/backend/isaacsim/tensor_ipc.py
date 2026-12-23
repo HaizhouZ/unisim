@@ -30,10 +30,11 @@ from unisim.backend.subprocess_ipc.cuda_ipc import (
     CudaIpcTransport,
 )
 
-ISAACSIM_TENSOR_SCHEMA_VERSION = 4
+ISAACSIM_TENSOR_SCHEMA_VERSION = 5
 ISAACSIM_CUDA_ATTACH = "TENSOR_CUDA_ATTACH"
 ISAACSIM_CUDA_STEP = "TENSOR_CUDA_STEP"
 ISAACSIM_CUDA_RESET = "TENSOR_CUDA_RESET"
+ISAACSIM_CUDA_DEFORMABLE = "TENSOR_CUDA_DEFORMABLE"
 ISAACSIM_CUDA_READY = "TENSOR_CUDA_READY"
 _ALIGNMENT_BYTES = 256
 _DLPACK_TENSOR_NAME = b"dltensor"
@@ -140,18 +141,23 @@ class IsaacSimCudaArenaLayout:
     body_state_offset: int
     sensor_state_offset: int
     size_bytes: int
+    nnode: int
+    nodal_positions_offset: int
+    nodal_velocities_offset: int
+    reset_nodal_positions_offset: int
+    reset_nodal_velocities_offset: int
 
     @classmethod
     def create(
-        cls, num_envs: int, nq: int, nv: int, nu: int, nbody: int = 0
+        cls, num_envs: int, nq: int, nv: int, nu: int, nbody: int = 0, nnode: int = 0
     ) -> "IsaacSimCudaArenaLayout":
-        values = (num_envs, nq, nv, nu, nbody)
+        values = (num_envs, nq, nv, nu, nbody, nnode)
         if any(isinstance(value, bool) or not isinstance(value, int) for value in values):
             raise TypeError("CUDA arena dimensions must be integers")
-        if num_envs <= 0 or min(nq, nv, nu, nbody) < 0:
+        if num_envs <= 0 or min(nq, nv, nu, nbody, nnode) < 0:
             raise ValueError(
                 "invalid CUDA arena dimensions: "
-                f"num_envs={num_envs}, nq={nq}, nv={nv}, nu={nu}, nbody={nbody}"
+                f"num_envs={num_envs}, nq={nq}, nv={nv}, nu={nu}, nbody={nbody}, nnode={nnode}"
             )
         qpos_offset = 0
         qvel_offset = qpos_offset + _align(num_envs * nq * np.dtype(np.float32).itemsize)
@@ -171,7 +177,14 @@ class IsaacSimCudaArenaLayout:
         sensor_state_offset = body_state_offset + _align(
             num_envs * nbody * 13 * np.dtype(np.float32).itemsize
         )
-        size = _align(sensor_state_offset + num_envs * 2 * 3 * np.dtype(np.float32).itemsize)
+        nodal_positions_offset = _align(
+            sensor_state_offset + num_envs * 2 * 3 * np.dtype(np.float32).itemsize
+        )
+        nodal_size = _align(num_envs * nnode * 3 * np.dtype(np.float32).itemsize)
+        nodal_velocities_offset = nodal_positions_offset + nodal_size
+        reset_nodal_positions_offset = nodal_velocities_offset + nodal_size
+        reset_nodal_velocities_offset = reset_nodal_positions_offset + nodal_size
+        size = reset_nodal_velocities_offset + nodal_size
         return cls(
             num_envs,
             nq,
@@ -189,6 +202,11 @@ class IsaacSimCudaArenaLayout:
             body_state_offset,
             sensor_state_offset,
             size,
+            nnode,
+            nodal_positions_offset,
+            nodal_velocities_offset,
+            reset_nodal_positions_offset,
+            reset_nodal_velocities_offset,
         )
 
     @property
@@ -204,22 +222,21 @@ class IsaacSimCudaArenaLayout:
             "reset_kd": (self.num_envs, self.nu),
             "body_state": (self.num_envs, self.nbody, 13),
             "sensor_state": (self.num_envs, 2, 3),
+            **{
+                name: (self.num_envs, self.nnode, 3)
+                for name in (
+                    "nodal_positions",
+                    "nodal_velocities",
+                    "reset_nodal_positions",
+                    "reset_nodal_velocities",
+                )
+                if self.nnode
+            },
         }
 
     @property
     def dtypes(self) -> dict[str, str]:
-        return {
-            "qpos": "float32",
-            "qvel": "float32",
-            "ctrl": "float32",
-            "reset_env_indices": "int64",
-            "reset_qpos": "float32",
-            "reset_qvel": "float32",
-            "reset_kp": "float32",
-            "reset_kd": "float32",
-            "body_state": "float32",
-            "sensor_state": "float32",
-        }
+        return {name: "int64" if name == "reset_env_indices" else "float32" for name in self.shapes}
 
     def to_wire(self) -> dict[str, int]:
         return {
@@ -239,6 +256,11 @@ class IsaacSimCudaArenaLayout:
             "body_state_offset": self.body_state_offset,
             "sensor_state_offset": self.sensor_state_offset,
             "size_bytes": self.size_bytes,
+            "nnode": self.nnode,
+            "nodal_positions_offset": self.nodal_positions_offset,
+            "nodal_velocities_offset": self.nodal_velocities_offset,
+            "reset_nodal_positions_offset": self.reset_nodal_positions_offset,
+            "reset_nodal_velocities_offset": self.reset_nodal_velocities_offset,
         }
 
     @classmethod
@@ -260,10 +282,17 @@ class IsaacSimCudaArenaLayout:
             "body_state_offset",
             "sensor_state_offset",
             "size_bytes",
+            "nnode",
+            "nodal_positions_offset",
+            "nodal_velocities_offset",
+            "reset_nodal_positions_offset",
+            "reset_nodal_velocities_offset",
         }:
             raise ValueError("malformed IsaacSim CUDA arena layout")
         layout = cls(**{key: value[key] for key in value})
-        if layout != cls.create(layout.num_envs, layout.nq, layout.nv, layout.nu, layout.nbody):
+        if layout != cls.create(
+            layout.num_envs, layout.nq, layout.nv, layout.nu, layout.nbody, layout.nnode
+        ):
             raise ValueError("IsaacSim CUDA arena layout offsets are not canonical")
         return layout
 
@@ -401,6 +430,7 @@ class HostCudaIpcArena:
         nv: int,
         nu: int,
         nbody: int,
+        nnode: int = 0,
         device: Any = "cuda",
     ) -> None:
         torch = import_torch()
@@ -408,7 +438,7 @@ class HostCudaIpcArena:
         if resolved.type != "cuda":
             raise ValueError(f"IsaacSim CUDA IPC requires a CUDA device, got {resolved}")
         index = resolved.index if resolved.index is not None else int(torch.cuda.current_device())
-        self.layout = IsaacSimCudaArenaLayout.create(num_envs, nq, nv, nu, nbody)
+        self.layout = IsaacSimCudaArenaLayout.create(num_envs, nq, nv, nu, nbody, nnode)
         self._torch = torch
         self._device_index = index
         self.closed = False
@@ -480,6 +510,22 @@ class HostCudaIpcArena:
     @property
     def sensor_state(self) -> Any:
         return self._view("sensor_state")
+
+    @property
+    def nodal_positions(self) -> Any:
+        return self._view("nodal_positions")
+
+    @property
+    def nodal_velocities(self) -> Any:
+        return self._view("nodal_velocities")
+
+    @property
+    def reset_nodal_positions(self) -> Any:
+        return self._view("reset_nodal_positions")
+
+    @property
+    def reset_nodal_velocities(self) -> Any:
+        return self._view("reset_nodal_velocities")
 
     def _view(self, name: str) -> Any:
         if self.closed or self._allocation is None:
@@ -753,6 +799,22 @@ class WorkerCudaIpcArena:
     @property
     def sensor_state(self) -> Any:
         return self._view("sensor_state")
+
+    @property
+    def nodal_positions(self) -> Any:
+        return self._view("nodal_positions")
+
+    @property
+    def nodal_velocities(self) -> Any:
+        return self._view("nodal_velocities")
+
+    @property
+    def reset_nodal_positions(self) -> Any:
+        return self._view("reset_nodal_positions")
+
+    @property
+    def reset_nodal_velocities(self) -> Any:
+        return self._view("reset_nodal_velocities")
 
     def _view(self, name: str) -> Any:
         if self.closed or self._memory is None:

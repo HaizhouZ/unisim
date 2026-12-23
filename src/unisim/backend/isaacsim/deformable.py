@@ -21,9 +21,25 @@ from unisim.backend.subprocess_ipc.backend import (
     _read_exactly_with_deadline,
     _release_worker,
 )
-from unisim.scene.deformables import DeformableSceneCfg, _positive
+from unisim.scene.deformables import DeformableMesh, DeformableSceneCfg, _positive
 
 from .dependencies import IsaacSimDependencyError, build_worker_env, resolve_isaacsim_runtime
+
+
+def deformable_mesh_payload(meshes: tuple[DeformableMesh, ...]) -> list[dict[str, Any]]:
+    """SDK-free frozen mesh declarations sent to either PhysX worker profile."""
+    return [
+        {
+            "name": mesh.name,
+            "vertices": mesh.vertices.tolist(),
+            "elements": mesh.elements.tolist(),
+            "youngs_modulus": mesh.youngs_modulus,
+            "poisson_ratio": mesh.poisson_ratio,
+            "density": mesh.density,
+            "thickness": mesh.thickness,
+        }
+        for mesh in meshes
+    ]
 
 
 class IsaacSimDeformableBackend(DeformableBackend):
@@ -66,18 +82,7 @@ class IsaacSimDeformableBackend(DeformableBackend):
             "ground": scene.ground,
             "shm": self._handle.name,
             "shape": shape,
-            "meshes": [
-                {
-                    "name": mesh.name,
-                    "vertices": mesh.vertices.tolist(),
-                    "elements": mesh.elements.tolist(),
-                    "youngs_modulus": mesh.youngs_modulus,
-                    "poisson_ratio": mesh.poisson_ratio,
-                    "density": mesh.density,
-                    "thickness": mesh.thickness,
-                }
-                for mesh in scene.meshes
-            ],
+            "meshes": deformable_mesh_payload(scene.meshes),
         }
         try:
             self._proc = subprocess.Popen(

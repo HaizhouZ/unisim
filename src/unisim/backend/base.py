@@ -1587,6 +1587,53 @@ class SimBackend(abc.ABC):
         """Return the immutable materialized public addresses, never native handles."""
         raise NotImplementedError(f"{self.backend_type} does not expose a scene layout")
 
+    def get_deformable_names(self) -> tuple[str, ...]:
+        """Named simulation meshes in declaration order."""
+        return ()
+
+    def get_deformable_capabilities(self) -> CapabilityReport:
+        """Declare the coupled mesh lifecycle of this simulation instance."""
+        return CapabilityReport(CapabilityScope(self.backend_type, "coupled"))
+
+    def get_deformable_views(
+        self, name: str, device: Any | None = None
+    ) -> Mapping[str, Any]:
+        """Return live device-resident positions and velocities for a named mesh.
+
+        Both are logically read-only float32 Torch tensors of shape (N, V, 3)
+        in declared node order and local environment world coordinates. Views
+        retain their addresses until the backend closes and publish the final
+        substep or selected state commit before return. Actual solver-memory
+        aliasing, as opposed to GPU publication, is separately negotiated.
+        """
+        raise NotImplementedError(f"{self.backend_type} does not expose deformable tensor state")
+
+    def set_deformable_state_tensor(
+        self, name: str, env_indices: Any, positions: Any, velocities: Any
+    ) -> None:
+        """Commit selected nodal rows in selector order on the backend device.
+
+        Inputs are finite float32 Torch tensors of shape (len(env_indices), V, 3).
+        """
+        raise NotImplementedError(f"{self.backend_type} does not support deformable tensor writes")
+
+    def set_deformable_force_tensor(self, name: str, forces: Any) -> None:
+        """Set persistent world-frame nodal forces in newtons.
+
+        The float32 Torch tensor has shape (N, V, 3) on the backend device.
+        Forces compose with rigid controls and remain active at every substep
+        until overwritten, including after resets. Write zeros to clear them.
+        """
+        raise NotImplementedError(f"{self.backend_type} does not support deformable tensor forces")
+
+    def reset_deformables_tensor(self, env_indices: Any | None = None) -> None:
+        """Restore rest positions and zero velocities for selected mesh rows.
+
+        Whole-scene rigid reset transactions restore these same rows together
+        with rigid state. This separate operation leaves rigid state untouched.
+        """
+        raise NotImplementedError(f"{self.backend_type} does not support tensor deformable reset")
+
     def get_ray_scene_description(
         self, body_names: Sequence[str] | None = None
     ) -> "RaySceneDescription":

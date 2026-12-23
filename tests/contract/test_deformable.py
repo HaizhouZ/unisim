@@ -22,6 +22,7 @@ from unisim import (
     create_deformable_backend,
     get_deformable_capabilities,
 )
+from unisim.scene import SceneCfg
 
 
 @pytest.fixture
@@ -126,6 +127,37 @@ def test_capability_manifest(tet):
         assert not any(item.runtime_verified(report.scope) for item in report.declarations)
     with pytest.raises(ValueError, match="unknown UniSim deformable backend"):
         create_deformable_backend("mujoco", DeformableSceneCfg((tet,)))
+
+
+def test_coupled_scene_contract_and_preflight(tet):
+    with pytest.raises(ValueError, match="require model_file or entity_assets"):
+        SceneCfg(deformable_meshes=(tet,))
+    with pytest.raises(ValueError, match="unique"):
+        SceneCfg(model_file="robot.xml", deformable_meshes=(tet, tet))
+    scene = SceneCfg(model_file="robot.xml", deformable_meshes=(tet,))
+    for name in ("fake", "mujoco", "libuipc"):
+        with pytest.raises(NotImplementedError, match="coupled SceneCfg"):
+            create_backend(name, scene)
+    newton = get_deformable_capabilities("newton", profile="coupled")
+    isaac = get_deformable_capabilities("isaacsim", profile="coupled")
+    assert newton.get("deformable.state.alias").support == SupportLevel.EXACT
+    assert newton.get("deformable.force.tensor").support == SupportLevel.EXACT
+    assert newton.get("deformable.articulation.surface_feedback").support == SupportLevel.EXACT
+    assert isaac.get("deformable.state.tensor").support == SupportLevel.EXACT
+    assert isaac.get("deformable.state.alias").support == SupportLevel.UNSUPPORTED
+    assert isaac.get("deformable.force.tensor").support == SupportLevel.UNSUPPORTED
+    assert isaac.get("deformable.articulation.volume_feedback").support == SupportLevel.EXACT
+    assert isaac.get("deformable.articulation.surface_feedback").support == SupportLevel.UNKNOWN
+    libuipc = get_deformable_capabilities("libuipc")
+    assert libuipc.get("deformable.state.tensor_snapshot").support == SupportLevel.EXACT
+    assert libuipc.get("deformable.force.host").support == SupportLevel.EXACT
+    assert libuipc.get("deformable.state.alias").support == SupportLevel.UNSUPPORTED
+    with pytest.raises(SemanticValidationError, match="deformable.force.tensor"):
+        create_backend(
+            "isaacsim",
+            scene,
+            semantic_requirements=SemanticRequirements(features=("deformable.force.tensor",)),
+        )
 
 
 def test_missing_libuipc_reports_optional_dependency(tet, monkeypatch):

@@ -26,6 +26,7 @@ from unisim.backend.base import (
     normalize_play_render_mode,
 )
 from unisim.capabilities.declarations import CapabilityReport, SupportLevel
+from unisim.capabilities.deformables import get_deformable_capabilities
 from unisim.capabilities.inspection import (
     REPORT_FIELDS,
     ConfigurationField,
@@ -550,9 +551,24 @@ class EnJadeBackend(SimBackend):
             raise NotImplementedError(f"Unsupported EnJade state fields: {selected}")
         return {k: views[k] for k in selected}
 
-    def get_deformable_views(self, name: str) -> Mapping[str, Any]:
+    def get_deformable_names(self) -> tuple[str, ...]:
+        self._check_open()
+        return tuple(self._io.cloth)
+
+    def get_deformable_capabilities(self) -> CapabilityReport:
+        if self.get_deformable_names():
+            return get_deformable_capabilities(self.backend_type, profile="coupled")
+        return super().get_deformable_capabilities()
+
+    def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
         """Return live CUDA positions and velocities of a named cloth or solid."""
         self._check_open()
+        if device is not None:
+            target = self._torch.device(device)
+            if target.type == "cuda" and target.index is None:
+                target = self._torch.device("cuda", self._torch.cuda.current_device())
+            if target != self._io.device:
+                raise ValueError(f"Expected {self._io.device}")
         return dict(self._io.cloth[name])
 
     def _finish(self) -> None:

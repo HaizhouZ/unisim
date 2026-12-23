@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +24,12 @@ class _StateBinding:
     velocities: np.ndarray
 
 
+@dataclass
+class _ForceBinding:
+    forces: np.ndarray
+    enabled: np.ndarray
+
+
 class LibuipcDeformableBackend(DeformableBackend):
     """One CUDA world with collision-isolated native subscenes."""
 
@@ -43,6 +49,7 @@ class LibuipcDeformableBackend(DeformableBackend):
             raise ValueError("device_id must be a nonnegative integer")
         self._uipc = load_libuipc_dependencies()
         self._feature_type = self._uipc.core.FiniteElementStateAccessorFeature
+        self._device_id = device_id
         try:
             get_device_identity(device_id)
         except CudaIpcError as exc:
@@ -58,7 +65,9 @@ class LibuipcDeformableBackend(DeformableBackend):
         self._accessor: Any = None
         self._all_state: _StateBinding | None = None
         self._patches: dict[str, list[_StateBinding]] = {}
+        self._force_bindings: dict[str, list[_ForceBinding]] = {}
         self._indices: dict[str, np.ndarray] = {}
+        self._tensor_indices: dict[str, Any] = {}
         try:
             self._create_world(device_id)
         except BaseException:
@@ -93,6 +102,7 @@ class LibuipcDeformableBackend(DeformableBackend):
             material.DiscreteShellBending().apply_to(
                 native, mesh.youngs_modulus, mesh.poisson_ratio
             )
+        material.FiniteElementExternalForce().apply_to(native, np.zeros(3), enable=False)
         return native
 
     def _bind_state(self, offset: int, count: int) -> _StateBinding:
@@ -148,6 +158,7 @@ class LibuipcDeformableBackend(DeformableBackend):
         self._accessor.copy_to(self._all_state.geometry)
         for mesh in self.scene.meshes:
             self._patches[mesh.name] = []
+            self._force_bindings[mesh.name] = []
             indices = []
             for slot in slots[mesh.name]:
                 meta = slot.geometry().meta()
@@ -160,6 +171,13 @@ class LibuipcDeformableBackend(DeformableBackend):
                     raise RuntimeError(f"libuipc changed the nodal ordering of {mesh.name!r}")
                 indices.append(part)
                 self._patches[mesh.name].append(self._bind_state(start, len(mesh.vertices)))
+                attrs = slot.geometry().vertices()
+                self._force_bindings[mesh.name].append(
+                    _ForceBinding(
+                        sdk.view(attrs.find("external_force")).reshape(-1, 3),
+                        sdk.view(attrs.find("external_force/is_constrained")).reshape(-1),
+                    )
+                )
             self._indices[mesh.name] = np.stack(indices)
         addresses = np.concatenate([indices.ravel() for indices in self._indices.values()])
         if not np.array_equal(np.sort(addresses), np.arange(vertex_count)):
@@ -173,6 +191,88 @@ class LibuipcDeformableBackend(DeformableBackend):
             self._all_state.positions[indices].astype(np.float32),
             self._all_state.velocities[indices].astype(np.float32),
         )
+
+    def get_deformable_state_tensor(self, name: str) -> Mapping[str, Any]:
+        """Return independent float32 CUDA snapshots using native D2D copies.
+
+        libuipc's FEM accessor does not export aliases to its solver storage.
+        Synchronize the device around the raw-pointer calls because the native
+        API does not expose its stream to Torch.
+        """
+        from uipc.backend import BufferView
+
+        with self._lock:
+            self._require_open()
+            indices = self._indices[name]
+            try:
+                import torch
+            except (ImportError, OSError) as exc:
+                raise LibuipcDependencyError(
+                    "CUDA tensor snapshots require CUDA-enabled Torch in the libuipc environment"
+                ) from exc
+            if not torch.cuda.is_available() or self._device_id >= torch.cuda.device_count():
+                raise LibuipcDependencyError(
+                    f"Torch cannot access libuipc CUDA device {self._device_id}"
+                )
+            device = torch.device(f"cuda:{self._device_id}")
+            with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
+                if name not in self._tensor_indices:
+                    self._tensor_indices[name] = torch.as_tensor(indices, device=device)
+                vertex_count = self._accessor.vertex_count()
+                positions = torch.empty((vertex_count, 3), dtype=torch.float64, device=device)
+                velocities = torch.empty_like(positions)
+                # BufferView counts Vector3 elements, not scalar doubles.
+                vector_bytes = 3 * positions.element_size()
+                position_buffer = BufferView(
+                    positions.data_ptr(), 0, vertex_count, vector_bytes, vector_bytes, "cuda"
+                )
+                velocity_buffer = BufferView(
+                    velocities.data_ptr(), 0, vertex_count, vector_bytes, vector_bytes, "cuda"
+                )
+                try:
+                    torch.cuda.synchronize(device)
+                    self._accessor.copy_position_to(position_buffer)
+                    self._accessor.copy_velocity_to(velocity_buffer)
+                    torch.cuda.synchronize(device)
+                except BaseException:
+                    self._faulted = True
+                    raise
+                gather = self._tensor_indices[name]
+                return {
+                    "positions": positions[gather].to(dtype=torch.float32),
+                    "velocities": velocities[gather].to(dtype=torch.float32),
+                }
+
+    def set_deformable_nodal_force(
+        self,
+        name: str,
+        forces: np.ndarray,
+        env_ids: Sequence[int] | np.ndarray | None = None,
+    ) -> None:
+        """Overwrite persistent host nodal forces in N for selected environments.
+
+        Forces apply on every physics substep and survive rest-state resets.
+        Write zeros to the selected environments to clear their loads. The SDK
+        reads host geometry attributes and uploads them internally each step.
+        """
+        with self._lock:
+            self._require_open()
+            rows = self._rows(env_ids)
+            shape = (len(rows), len(self._meshes[name].vertices), 3)
+            values = np.asarray(forces)
+            if values.shape != shape or values.dtype.kind not in "fi":
+                raise ValueError(f"nodal forces must contain real numbers with shape {shape}")
+            values = np.ascontiguousarray(values, dtype=np.float32)
+            if not np.isfinite(values).all():
+                raise ValueError("nodal forces must be finite float32 values")
+            try:
+                for row, force in zip(rows, values, strict=True):
+                    binding = self._force_bindings[name][int(row)]
+                    binding.forces[:] = force
+                    binding.enabled[:] = np.any(force != 0, axis=-1)
+            except BaseException:
+                self._faulted = True
+                raise
 
     def _write_states(self, rows: np.ndarray, states: Mapping[str, DeformableState]) -> None:
         for name, state in states.items():
@@ -192,6 +292,8 @@ class LibuipcDeformableBackend(DeformableBackend):
 
     def _close_native(self) -> None:
         self._patches.clear()
+        self._force_bindings.clear()
+        self._tensor_indices.clear()
         self._all_state = None
         self._accessor = self._world = self._native_scene = self._engine = None
         self._workspace.cleanup()

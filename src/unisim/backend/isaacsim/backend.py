@@ -54,6 +54,8 @@ from unisim.backend.subprocess_ipc.sensors import (
     SceneSensorSpec,
     UnsupportedSensorSpec,
 )
+from unisim.capabilities.declarations import CapabilityReport
+from unisim.capabilities.deformables import get_deformable_capabilities
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.interval import (
     INTERVAL_TERM_BODY_FORCE,
@@ -82,11 +84,13 @@ from unisim.dr.types import (
 from unisim.scene.entities import SceneResetRequest
 from unisim.utils.progress import progress_enabled
 
+from .deformable import deformable_mesh_payload
 from .dependencies import build_worker_env, resolve_isaacsim_runtime
 from .physx_solver import PHYSX_SOLVER_AUTHORED_FIELDS, PhysxSolverConfig, solver_value_matches
 from .raw_usd_cache import resolve_raw_usd_cache_root, resolve_role_usd_cache_root
 from .tensor_ipc import (
     ISAACSIM_CUDA_ATTACH,
+    ISAACSIM_CUDA_DEFORMABLE,
     ISAACSIM_CUDA_READY,
     ISAACSIM_CUDA_RESET,
     ISAACSIM_CUDA_STEP,
@@ -215,6 +219,18 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             raise TypeError(
                 f"share_friction_materials must be a boolean, got {share_friction_materials!r}"
             )
+        self._deformable_meshes = getattr(scene, "deformable_meshes", ())
+        self._deformable_slices: dict[str, slice] = {}
+        node_count = 0
+        if self._deformable_meshes and (
+            not tensor_cuda_ipc or not getattr(scene, "entity_assets", ())
+        ):
+            raise NotImplementedError(
+                "IsaacSim coupled deformables require mapped entity_assets and tensor_cuda_ipc=True"
+            )
+        for mesh in self._deformable_meshes:
+            self._deformable_slices[mesh.name] = slice(node_count, node_count + len(mesh.vertices))
+            node_count += len(mesh.vertices)
         self._share_friction_materials = share_friction_materials
         if env_spacing is not None:
             if isinstance(env_spacing, bool) or not isinstance(env_spacing, (int, float)):
@@ -312,6 +328,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
                 None if role_usd_cache_root is None else str(role_usd_cache_root)
             ),
             "tensor_cuda_ipc": getattr(self, "_tensor_cuda_ipc_requested", False),
+            "deformable_meshes": deformable_mesh_payload(getattr(self, "_deformable_meshes", ())),
             "share_friction_materials": getattr(self, "_share_friction_materials", False),
             "env_spacing": getattr(self, "_env_spacing", 2.0),
         }
@@ -635,10 +652,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
                 )
 
         body_mass: np.ndarray | None = None
-        if (
-            RESET_TERM_BODY_MASS in host_values
-            or RESET_TERM_BASE_MASS in host_values
-        ):
+        if RESET_TERM_BODY_MASS in host_values or RESET_TERM_BASE_MASS in host_values:
             body_mass = (
                 self._coerce_mapped_reset_field(
                     host_values[RESET_TERM_BODY_MASS], "body_mass", (count, layout.nbody)
@@ -1215,6 +1229,11 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             nv=layout.nv,
             nu=layout.nu,
             nbody=layout.nbody,
+            **(
+                {"nnode": sum(len(mesh.vertices) for mesh in self._deformable_meshes)}
+                if getattr(self, "_deformable_meshes", ())
+                else {}
+            ),
             device="cuda",
         )
         try:
@@ -1362,6 +1381,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
         _, (spec, body_id) = candidates[0]
         torch = import_torch()
         from unisim.utils import math as tensor_math
+
         body = arena.body_state[:, int(body_id)]
         if spec.kind == "framepos":
             local_pos = torch.as_tensor(
@@ -1554,6 +1574,115 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             ang_vel_w=selected_body_state[:, :, 10:13],
         )
 
+    def get_deformable_names(self) -> tuple[str, ...]:
+        return tuple(getattr(self, "_deformable_slices", {}))
+
+    def get_deformable_capabilities(self) -> CapabilityReport:
+        if self.get_deformable_names():
+            return get_deformable_capabilities(self.backend_type, profile="coupled")
+        return super().get_deformable_capabilities()
+
+    def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
+        part = self._deformable_slices[name]
+        arena = self._ensure_cuda_ipc_arena()
+        positions = arena.nodal_positions
+        if device is not None:
+            validate_torch_device(
+                (str(positions.device),),
+                device,
+                current_device=arena.device_index,
+                label="IsaacSim CUDA IPC nodal views",
+            )
+        arena.wait_state()
+        return {"positions": positions[:, part], "velocities": arena.nodal_velocities[:, part]}
+
+    def _validate_cuda_reset_row_values(self, env_indices: Any, count: int, label: str) -> None:
+        torch = import_torch()
+        self._cuda_reset_selected.zero_()
+        safe_rows = env_indices.clamp(
+            min=self._cuda_reset_row_bounds[0], max=self._cuda_reset_row_bounds[1]
+        )
+        self._cuda_reset_selected[safe_rows] = self._cuda_reset_true
+        # One bounded synchronization combines row-range and uniqueness closure.
+        # Finite checks remain producer/task responsibility; no bulk state is
+        # reduced and downloaded here.
+        checks = torch.stack(
+            (env_indices.min(), env_indices.max(), self._cuda_reset_selected.sum())
+        )
+        row_min, row_max, unique_count = checks.tolist()
+        if row_min < 0 or row_max >= self._num_envs:
+            raise IndexError(f"{label} are out of range")
+        if unique_count != count:
+            raise ValueError(f"{label} must be unique")
+
+    def _deformable_commit_rows(self, arena: HostCudaIpcArena, env_indices: Any) -> int:
+        require_cuda_tensor_of_dtype(
+            env_indices, rank=1, name="deformable env_indices", dtype="int64"
+        )
+        validate_torch_device(
+            (str(arena.nodal_positions.device),),
+            env_indices.device,
+            current_device=arena.device_index,
+            label="IsaacSim CUDA IPC deformable rows",
+        )
+        count = int(env_indices.shape[0])
+        if count > self._num_envs:
+            raise ValueError("deformable rows exceed environment count")
+        if count:
+            self._validate_cuda_reset_row_values(env_indices, count, "IsaacSim deformable rows")
+        return count
+
+    def set_deformable_state_tensor(
+        self, name: str, env_indices: Any, positions: Any, velocities: Any
+    ) -> None:
+        part = self._deformable_slices[name]
+        arena = self._ensure_cuda_ipc_arena()
+        count = self._deformable_commit_rows(arena, env_indices)
+        expected = (count, part.stop - part.start, 3)
+        torch = import_torch()
+        for tensor, label in ((positions, "positions"), (velocities, "velocities")):
+            require_cuda_tensor(tensor, rank=3, name=label)
+            validate_torch_device(
+                (str(arena.nodal_positions.device),),
+                tensor.device,
+                current_device=arena.device_index,
+                label=label,
+            )
+            if tuple(tensor.shape) != expected:
+                raise ValueError(f"{label} must have shape {expected}")
+        if count == 0:
+            return
+        if not bool((torch.isfinite(positions).all() & torch.isfinite(velocities).all()).item()):
+            raise ValueError("deformable state must be finite")
+        arena.reset_env_indices[:count].copy_(env_indices, non_blocking=True)
+        arena.reset_nodal_positions[:count, part].copy_(positions, non_blocking=True)
+        arena.reset_nodal_velocities[:count, part].copy_(velocities, non_blocking=True)
+        arena.record_reset()
+        self._request(
+            ISAACSIM_CUDA_DEFORMABLE, {"count": count, "name": name}, expect=protocol.CMD_READY
+        )
+        arena.wait_state()
+
+    def reset_deformables_tensor(self, env_indices: Any | None = None) -> None:
+        if not self.get_deformable_names():
+            return
+        arena = self._ensure_cuda_ipc_arena()
+        if env_indices is None:
+            torch = import_torch()
+            env_indices = torch.arange(self._num_envs, device=arena.nodal_positions.device)
+        count = self._deformable_commit_rows(arena, env_indices)
+        if count == 0:
+            return
+        arena.reset_env_indices[:count].copy_(env_indices, non_blocking=True)
+        arena.record_reset()
+        self._request(
+            ISAACSIM_CUDA_DEFORMABLE, {"count": count, "name": None}, expect=protocol.CMD_READY
+        )
+        arena.wait_state()
+
+    def set_deformable_force_tensor(self, name: str, forces: Any) -> None:
+        raise NotImplementedError("PhysX 5.1 deformable tensor views do not expose nodal forces")
+
     def step_tensor(self, ctrl: Any, nsteps: int = 1) -> dict | None:
         if isinstance(nsteps, bool) or not isinstance(nsteps, int) or nsteps <= 0:
             raise ValueError(f"nsteps must be a positive integer, got {nsteps!r}")
@@ -1630,23 +1759,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             raise ValueError(f"reset qvel must have shape {expected_qvel}, got {tuple(qvel.shape)}")
         if count == 0:
             return {"timing": {"cuda_ipc": True, "cuda_ipc_reset_bytes": 0.0}}
-        torch = import_torch()
-        self._cuda_reset_selected.zero_()
-        safe_rows = env_indices.clamp(
-            min=self._cuda_reset_row_bounds[0], max=self._cuda_reset_row_bounds[1]
-        )
-        self._cuda_reset_selected[safe_rows] = self._cuda_reset_true
-        # One bounded synchronization combines row-range and uniqueness closure.
-        # Finite checks remain producer/task responsibility; no bulk state is
-        # reduced and downloaded here.
-        checks = torch.stack(
-            (env_indices.min(), env_indices.max(), self._cuda_reset_selected.sum())
-        )
-        row_min, row_max, unique_count = checks.tolist()
-        if row_min < 0 or row_max >= self._num_envs:
-            raise IndexError("IsaacSim CUDA IPC reset rows are out of range")
-        if unique_count != count:
-            raise ValueError("IsaacSim CUDA IPC reset rows must be unique")
+        self._validate_cuda_reset_row_values(env_indices, count, "IsaacSim CUDA IPC reset rows")
 
         wire_randomization = self._cuda_tensor_reset_wire_payload(
             randomization, row_count=count, device=device

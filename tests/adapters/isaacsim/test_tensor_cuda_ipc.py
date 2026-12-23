@@ -1733,7 +1733,7 @@ def test_real_raw_cuda_arena_exports_stable_torch_views() -> None:
         assert torch.equal(arena.sensor_state.cpu(), torch.full((2, 2, 3), -4.0))
         payload = arena.to_payload()
         assert payload["device_uuid"]
-        assert payload["schema_version"] == 4
+        assert payload["schema_version"] == 5
         assert payload["sensors"] == []
         assert "reset_event" in payload
         assert payload["layout"] == arena.layout.to_wire()

@@ -81,6 +81,16 @@ class DeformableBackend(ABC):
     def get_deformable_names(self) -> tuple[str, ...]:
         return tuple(self._meshes)
 
+    def get_deformable_state_tensor(self, name: str) -> Mapping[str, Any]:
+        """Return fresh device snapshots of the named nodal positions and velocities."""
+        raise NotImplementedError(f"{self.backend_type} does not support tensor nodal snapshots")
+
+    def set_deformable_nodal_force(
+        self, name: str, forces: np.ndarray, env_ids: Sequence[int] | np.ndarray | None = None
+    ) -> None:
+        """Set persistent host nodal forces for selected environments in newtons."""
+        raise NotImplementedError(f"{self.backend_type} does not support host nodal forces")
+
     def get_deformable_state(self, name: str) -> DeformableState:
         """Return an independent host snapshot of authoritative nodal state."""
         with self._lock:

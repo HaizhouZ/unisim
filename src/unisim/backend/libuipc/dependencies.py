@@ -17,6 +17,7 @@ def load_libuipc_dependencies() -> Any:
     hint = "Install a CUDA-enabled libuipc Python build (pyuipc, imported as uipc)."
     try:
         sdk = importlib.import_module("uipc")
+        backend = importlib.import_module("uipc.backend")
         constitution = importlib.import_module("uipc.constitution")
         core = importlib.import_module("uipc.core")
         geometry = importlib.import_module("uipc.geometry")
@@ -26,10 +27,14 @@ def load_libuipc_dependencies() -> Any:
             core.FiniteElementStateAccessorFeature.create_geometry,
             core.FiniteElementStateAccessorFeature.copy_from,
             core.FiniteElementStateAccessorFeature.copy_to,
+            core.FiniteElementStateAccessorFeature.copy_position_to,
+            core.FiniteElementStateAccessorFeature.copy_velocity_to,
             core.FiniteElementStateAccessorFeature.vertex_count,
+            backend.BufferView,
             constitution.StableNeoHookean,
             constitution.NeoHookeanShell,
             constitution.DiscreteShellBending,
+            constitution.FiniteElementExternalForce,
             geometry.tetmesh,
             geometry.trimesh,
         )

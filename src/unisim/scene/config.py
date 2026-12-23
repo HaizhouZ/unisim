@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from unisim.dr.types import FixedVariantPlan
+from unisim.scene.deformables import DeformableMesh, validate_deformable_meshes
 from unisim.scene.entities import (
     EntityVariantBinding,
     SceneEntitySpec,
@@ -121,6 +122,8 @@ class SceneCfg:
     reject the scene at composition negotiation instead of silently dropping
     pairs.
     """
+    deformable_meshes: tuple[DeformableMesh, ...] = ()
+    """Finite-element meshes simulated together with the rigid scene."""
 
     def __post_init__(self) -> None:
         self.validate_composition()
@@ -128,6 +131,9 @@ class SceneCfg:
     def validate_composition(self, num_envs: int | None = None) -> None:
         validate_entity_declarations(self.entity_assets, self.entity_variant, num_envs)
         _validate_contact_excludes(self.contact_excludes, self.entity_assets)
+        validate_deformable_meshes(self.deformable_meshes, allow_empty=True)
+        if self.deformable_meshes and not (self.model_file or self.entity_assets):
+            raise ValueError("coupled deformable_meshes require model_file or entity_assets")
         if self.entity_assets:
             if self.model_file:
                 raise ValueError("use either model_file or entity_assets, not both")
@@ -148,6 +154,8 @@ def require_scene_composition_support(scene: SceneCfg | None, backend: str) -> N
         # before consuming a scene. Only typed scene declarations are gated here.
         return
     scene.validate_composition()
+    if scene.deformable_meshes and backend not in {"newton", "isaacsim"}:
+        raise NotImplementedError(f"{backend} does not support coupled SceneCfg deformable meshes")
     if scene.entity_assets:
         from unisim.capabilities import SupportLevel
         from unisim.capabilities.inventory import get_adapter_capabilities

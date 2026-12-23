@@ -129,17 +129,23 @@ class DeformableSceneCfg:
     ground: bool = True
 
     def __post_init__(self) -> None:
-        if (
-            not isinstance(self.meshes, tuple)
-            or not self.meshes
-            or any(not isinstance(mesh, DeformableMesh) for mesh in self.meshes)
-        ):
-            raise TypeError("meshes must be a nonempty tuple of DeformableMesh")
-        if len({mesh.name for mesh in self.meshes}) != len(self.meshes):
-            raise ValueError("deformable mesh names must be unique")
+        validate_deformable_meshes(self.meshes, allow_empty=False)
         if isinstance(self.gravity, (bool, np.bool_)) or not isinstance(self.gravity, Real):
             raise TypeError("gravity must be a real number")
         gravity = _vector((0.0, 0.0, self.gravity), 3, "gravity")[-1]
         object.__setattr__(self, "gravity", gravity)
         if not isinstance(self.ground, bool):
             raise TypeError("ground must be bool")
+
+
+def validate_deformable_meshes(meshes: tuple[DeformableMesh, ...], *, allow_empty: bool) -> None:
+    """Validate names and types shared by standalone and coupled scenes."""
+    if (
+        not isinstance(meshes, tuple)
+        or (not allow_empty and not meshes)
+        or any(not isinstance(mesh, DeformableMesh) for mesh in meshes)
+    ):
+        expected = "a tuple" if allow_empty else "a nonempty tuple"
+        raise TypeError(f"meshes must be {expected} of DeformableMesh")
+    if len({mesh.name for mesh in meshes}) != len(meshes):
+        raise ValueError("deformable mesh names must be unique")
