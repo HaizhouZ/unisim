@@ -55,9 +55,10 @@ def get_deformable_capabilities(
 def _coupled_capabilities(backend_type: str) -> CapabilityReport:
     exact = SupportLevel.EXACT
     unsupported = SupportLevel.UNSUPPORTED
-    coupled = backend_type in {"newton", "isaacsim", "enjade"}
-    portable = backend_type in {"newton", "isaacsim"}
+    coupled = backend_type in {"newton", "isaacsim", "enjade", "libuipc"}
+    portable = backend_type in {"newton", "isaacsim", "libuipc"}
     newton = backend_type == "newton"
+    libuipc = backend_type == "libuipc"
     features = (
         (
             "deformable.articulation",
@@ -102,14 +103,20 @@ def _coupled_capabilities(backend_type: str) -> CapabilityReport:
         (
             "deformable.state.write_tensor",
             exact if portable else unsupported,
-            "Selected device nodal-state commits"
+            "Selected Torch nodal-state commits through explicit host ingress"
+            if libuipc
+            else "Selected device nodal-state commits"
             if portable
             else "No selected device nodal writes",
         ),
         (
             "deformable.force.tensor",
-            exact if newton else unsupported,
-            "Persistent native nodal forces" if newton else "No native device nodal force channel",
+            exact if newton or libuipc else unsupported,
+            "Persistent native nodal forces"
+            if newton
+            else "CUDA tensor controls with explicit host effort ingress"
+            if libuipc
+            else "No native device nodal force channel",
         ),
         (
             "deformable.reset.selected",

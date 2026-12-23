@@ -97,7 +97,7 @@ def test_native_device_buffer_is_vector_strided(backend):
         pytest.skip("CUDA-enabled Warp is required for this BufferView check")
     from uipc.backend import BufferView
 
-    count = backend._accessor.vertex_count()
+    count = backend._fem.accessor.vertex_count()
     for name in backend.get_deformable_names():
         host = backend.get_deformable_state(name)
         force = np.zeros_like(host.positions[1:])
@@ -105,8 +105,8 @@ def test_native_device_buffer_is_vector_strided(backend):
         backend.set_deformable_nodal_force(name, force, [1])
     backend.step(2)
     for field, method in (
-        ("positions", backend._accessor.copy_position_to),
-        ("velocities", backend._accessor.copy_velocity_to),
+        ("positions", backend._fem.accessor.copy_position_to),
+        ("velocities", backend._fem.accessor.copy_velocity_to),
     ):
         values = warp.empty((count, 3), dtype=warp.float64, device="cuda:0")
         warp.synchronize_device(values.device)
@@ -116,7 +116,7 @@ def test_native_device_buffer_is_vector_strided(backend):
         for name in backend.get_deformable_names():
             host = backend.get_deformable_state(name)
             np.testing.assert_allclose(
-                native[backend._indices[name]], getattr(host, field), atol=1e-6
+                native[backend._fem.indices[name]], getattr(host, field), atol=1e-6
             )
 
 

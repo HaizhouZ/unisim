@@ -296,6 +296,8 @@ def _create_backend(
     newton_capacity_check_steps = kwargs.pop("newton_capacity_check_steps", 1)
     newton_use_cuda_graph = kwargs.pop("newton_use_cuda_graph", False)
     newton_deferred_contact_publication = kwargs.pop("newton_deferred_contact_publication", False)
+    libuipc_device_id = kwargs.pop("libuipc_device_id", None)
+    libuipc_device_io = kwargs.pop("libuipc_device_io", False)
     superdex_num_workers = kwargs.pop("superdex_num_workers", 0)
     superdex_execution_mode = kwargs.pop("superdex_execution_mode", "batch")
     superdex_effort_limits = kwargs.pop("superdex_effort_limits", None)
@@ -491,6 +493,26 @@ def _create_backend(
         kwargs["use_cuda_graph"] = newton_use_cuda_graph
         kwargs["deferred_contact_publication"] = newton_deferred_contact_publication
         return NewtonBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
+    if backend_type == "libuipc":
+        from .backend.libuipc.backend import LibuipcBackend
+
+        if body_state_required:
+            raise NotImplementedError("libuipc does not support injected MJCF body sensors")
+        if position_actuator_gains is not None:
+            raise ValueError("libuipc reads position actuator gains from the authored MJCF")
+        _warn_ignored_mujoco_options(
+            "libuipc",
+            post_step_forward_sensor=post_step_forward_sensor,
+            iterations=iterations,
+            chunk_size=chunk_size,
+            adaptive_chunk_size=adaptive_chunk_size,
+            cpu_ids=cpu_ids,
+            bench_nsteps=bench_nsteps,
+        )
+        if libuipc_device_id is not None:
+            kwargs["device_id"] = libuipc_device_id
+        kwargs["device_io"] = libuipc_device_io
+        return LibuipcBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "superdex":
         from .backend.superdex import SuperDexBackend
 

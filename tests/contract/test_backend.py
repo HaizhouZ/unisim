@@ -91,6 +91,7 @@ def test_adapter_manifest_covers_roadmap_backends() -> None:
         "mjwarp",
         "enjade",
         "newton",
+        "libuipc",
         "superdex",
         "genesis",
         "isaacgym",

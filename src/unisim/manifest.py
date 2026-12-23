@@ -37,6 +37,7 @@ ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
     AdapterSpec("mjwarp", "mjwarp", "available"),
     AdapterSpec("enjade", "enjade", "available"),
     AdapterSpec("newton", "newton", "available"),
+    AdapterSpec("libuipc", "libuipc", "available"),
     AdapterSpec("superdex", "superdex", "available"),
     AdapterSpec("genesis", "genesis", "available"),
     AdapterSpec("isaacgym", "isaacgym", "available"),
@@ -56,7 +57,7 @@ def adapter_spec(name: str) -> AdapterSpec:
 DEFORMABLE_BACKEND_SPECS: tuple[AdapterSpec, ...] = (
     adapter_spec("newton"),
     adapter_spec("isaacsim"),
-    AdapterSpec("libuipc", "libuipc", "available"),
+    adapter_spec("libuipc"),
 )
 
 

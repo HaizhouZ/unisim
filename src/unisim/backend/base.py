@@ -120,9 +120,10 @@ class TensorExecution(Enum):
     """Execution profile of the optional backend tensor lifecycle.
 
     ``DEVICE_RESIDENT`` keeps the backend hot path and returned state arrays on
-    the same accelerator device. ``HOST_BRIDGE`` executes physics on host
-    arrays but accepts accelerator control/state tensors at explicit, measured
-    host-transfer boundaries. ``UNSUPPORTED`` is the fail-closed default.
+    the same accelerator device. ``HOST_BRIDGE`` accepts accelerator
+    control/state tensors at explicit, measured host-transfer boundaries,
+    including CUDA solvers with host-mediated control or state writes.
+    ``UNSUPPORTED`` is the fail-closed default.
     """
 
     UNSUPPORTED = "unsupported"
@@ -782,9 +783,10 @@ class HostBridgeTransferPlan(abc.ABC):
     """Public, backend-owned execution plan for explicit host transfers.
 
     Implementations preallocate staging and destination buffers and expose the
-    four semantic boundaries separately: control D2H, physics, state/sensor
-    H2D, reset D2H, and (after reset) selected state/sensor H2D. They never
-    imply device-resident physics.
+    semantic boundaries separately: control staging, physics, state/sensor
+    publication, reset ingress, and selected post-reset publication. A CUDA
+    solver with host-mediated writes may publish its native state by D2D
+    copies. The declared profile makes no device-resident lifecycle claim.
     """
 
     last_timing: dict[str, float]
@@ -803,15 +805,15 @@ class HostBridgeTransferPlan(abc.ABC):
 
     @abc.abstractmethod
     def write_control(self, ctrl: Any) -> None:
-        """Stage one complete control tensor on the host."""
+        """Stage one complete policy control tensor for the native ingress."""
 
     @abc.abstractmethod
     def step(self, nsteps: int = 1) -> dict | None:
-        """Run CPU physics with the tensor control staged by ``write_control``."""
+        """Run host-mediated physics with the control staged by ``write_control``."""
 
     @abc.abstractmethod
     def read_state_sensors(self) -> Mapping[str, Any]:
-        """Return persistent tensor views after one packed H2D read."""
+        """Return persistent tensor views after packed state publication."""
 
     @abc.abstractmethod
     def apply_reset(
@@ -821,11 +823,11 @@ class HostBridgeTransferPlan(abc.ABC):
         qvel: Any,
         randomization: Any | None = None,
     ) -> dict | None:
-        """Pack selected reset rows once, D2H them, and commit CPU physics."""
+        """Pack selected reset rows for the host-mediated native state commit."""
 
     @abc.abstractmethod
     def read_selected_state_sensors(self) -> Mapping[str, Any]:
-        """Return full views after one packed selected-row post-reset H2D."""
+        """Return full views after the selected-row post-reset publication."""
 
     @abc.abstractmethod
     def close(self) -> None:
@@ -1590,6 +1592,10 @@ class SimBackend(abc.ABC):
     def get_deformable_names(self) -> tuple[str, ...]:
         """Named simulation meshes in declaration order."""
         return ()
+
+    def get_tensor_transfer_stats(self) -> Mapping[str, int]:
+        """Return measured transfer counters for adapters that expose them."""
+        raise NotImplementedError(f"{self.backend_type} does not expose tensor transfer counters")
 
     def get_deformable_capabilities(self) -> CapabilityReport:
         """Declare the coupled mesh lifecycle of this simulation instance."""

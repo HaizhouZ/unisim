@@ -57,7 +57,9 @@ def test_native_deformable_lifecycle(native_backend):
         if engine == "libuipc":
             from uipc import builtin, view
 
-            native_shell = backend._build_mesh(shell)
+            from unisim.backend.libuipc.fem import build_fem_mesh
+
+            native_shell = build_fem_mesh(backend._uipc, shell)
             radius = view(native_shell.vertices().find(builtin.thickness))
             np.testing.assert_allclose(radius, shell.thickness / 2)
         assert_deformable_backend_conformance(backend)

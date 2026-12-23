@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added the lazy libuipc `SimBackend` for fixed-base MJCF scalar-joint ABD articulations coupled to FEM meshes, with native contact isolation, GPU Torch PD controls and stable published D2D state. The official SDK profile stages effort and reset inputs explicitly through host APIs; the optional extended SDK profile accepts GPU-native joint efforts, FEM forces and selected state payloads. Added packed and mask reset, transfer counters, and validated both profiles with UniLab PPO.
+
 - Integrated portable finite-element meshes into `SceneCfg` and `SimBackend` for coupled training. Newton 1.5.1 couples its existing articulated MuJoCo solver to native VBD, exposes stable Torch aliases of the coupled nodal state and consumes persistent tensor nodal forces. Isaac Sim 5.1 mapped entity scenes expose stable CUDA IPC deformable views with device-to-device publication and selected state commits. Both reset deformable rows with the rigid reset transaction. PhysX currently exposes no native nodal-force API, and reciprocal surface feedback is unverified. libuipc adds standalone native host nodal forces and CUDA device snapshots, with explicit limits on portable articulated training. EnJade's existing live deformable views now implement the common `SimBackend` read surface.
 
 - Added a portable finite-element scene and nodal state lifecycle with lazy Newton VBD, Isaac Sim PhysX deformable, and libuipc adapters. The `create_deformable_backend()` factory supports tetrahedra and triangle shells, replicated environments, fixed timestep stepping, and selected nodal commits. See `docs/en/deformable-simulation.md` for runtime profiles and conformance scope.

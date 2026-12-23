@@ -68,9 +68,15 @@ sim.close()
 |---|---|---|---|
 | Newton 1.5.1 | SolverMuJoCo 与 SolverVBD 原生实验性滞后冲量 proxy；已验证体积软体冲量及薄壳持续载荷反馈 | 原生耦合父模型数组的 Torch 别名 | 支持 |
 | Isaac Sim 5.1 | PhysX beta mapped entity 场景；已验证体积软体反作用和薄壳接触，平板测试中未观察到薄壳反作用 | 地址稳定的 CUDA IPC 张量，通过 PhysX 设备到设备复制发布 | 已安装的软体 Tensor API 不提供 |
-| libuipc 1.0.1 | 已独立验证原生 affine/FEM 接触，适配器暂不支持可移植关节体 `SceneCfg` | 通过 FEM accessor 提供独立场景设备到设备快照 | 仅独立场景主机节点力 |
+| libuipc 1.0.1 | 原生固定基座 affine-body 转动/滑动关节与 FEM 在隔离子场景中耦合 | 稳定 D2D 刚体和网格快照，投影为 Torch 状态 | 默认 CUDA 张量输入经显式主机入口，扩展 SDK 支持原生 D2D 入口 |
 
 Newton 复用现有适配器的刚体导入、驱动控制、packed reset 和刚体状态视图。proxy 求解器使用原生滞后反馈，且子求解器内部具有独立状态；瞬时冲击和薄壳可能需要更小的时间步或适当的接触参数。刚柔耦合 Newton 接受 `deformable_iterations`、`deformable_contact_radius` 和 `deformable_contact_margin`。Isaac 要求 `entity_assets`，并通过工厂设置 `isaacsim_tensor_cuda_ipc=True`，使用 5.1 worker。`get_deformable_capabilities(engine, profile="coupled")` 声明可移植配置，`sim.get_deformable_capabilities()` 报告实例能力。任务需要时协商 `deformable.state.alias`、`deformable.force.tensor`，以及分别声明的 `deformable.articulation.volume_feedback` 和 `deformable.articulation.surface_feedback`。
+
+### libuipc 刚柔耦合关节体
+
+通过 `create_backend("libuipc", scene, num_envs, sim_dt, libuipc_device_id=0)` 仿真固定基座 MJCF 标量滑动关节、有限位转动关节、固定连杆和基本碰撞几何。关节体和 FEM 约束共享一个 CUDA IPC world，环境通过子场景隔离。公开标量关节坐标由原生仿射变换投影得到，刚体与关节约束刚度为近似参数。位置驱动目标通过 CUDA Torch PD 控制转为原生关节力。官方 pyuipc 1.0.1 运行时使用可计量的主机关节力和状态重置入口，并以 D2D 复制发布公开状态。可选的 `libuipc_device_io=True` 配置需要扩展 SDK 的设备状态与设备力功能。它在 CUDA 存储之间直接传输关节力、节点力和选定状态数据，选行重置索引仍经主机选择原生地址区间。`get_tensor_transfer_stats()` 提供实测 D2H、H2D、D2D 次数及字节数。两种配置均不提供求解器状态的直接别名。
+
+扩展 SDK 的 Python 绑定需要 `AffineBodyDeviceStateFeature`、`FiniteElementDeviceStateFeature`、`FiniteElementForceDeviceFeature`、`PrismaticJointEffortDeviceFeature` 和 `RevoluteJointEffortDeviceFeature`。本地验证使用重新编译的 CUDA backend 及 CPython 3.12 验证绑定；标准 wheel 仍可用于默认主机入口配置。原生耦合配置拒绝可移动基座、不支持的关节、接触排除、声明式传感器与固定变体。
 
 ## 运行时配置
 
@@ -91,3 +97,5 @@ Newton 的软体工厂支持 `iterations`、`contact_radius` 和 `contact_margin
 运行时测试 `tests/adapters/newton/test_coupled_deformables.py` 和 `tests/adapters/isaacsim/test_coupled_deformables.py` 在两个环境中验证固定基座滑动关节平板与声明的四面体和三角网格接触，检查设备发布地址、选行节点写入与联合重置，并测量关节体接触反馈。Newton 测试覆盖常规步进、原生 CUDA Graph capture、持久设备节点力及薄壳持续接触载荷。Isaac 测试验证体积软体反作用与薄壳碰撞；独立 libuipc 测试 `tests/adapters/libuipc/test_deformable_runtime.py` 验证原生 CUDA 快照、主机力写入及双向原生 affine/FEM 接触。
 
 配套 UniLab `soft_gripper_lift` 训练配置也已在本地 RTX 4090 上使用 Torch 2.14.0 和相同引擎版本验证。Newton 使用 32 个环境、256 个环境步完成一次 PPO 学习迭代，Isaac Sim 使用 8 个环境、64 个环境步完成一次迭代，两者均保存了 checkpoint。任务包含三个滑动关节的夹爪和一个四面体软体，覆盖场景构建、packed episode reset、设备端观测、驱动策略与学习器更新。
+
+libuipc 的 UniLab 训练配置分别在官方 SDK 和重编译的直接设备 SDK 下，以八个环境、64 个环境步完成一次 PPO 学习迭代。两者均通过双环境 Manager 选行重置隔离与设备视图地址稳定测试；直接设备配置额外验证关节力及节点力 D2D 传输，控制步中无 D2H 数据传输。

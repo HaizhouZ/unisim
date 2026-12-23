@@ -205,6 +205,12 @@ _TENSOR_PLATFORM_BOUNDARIES: dict[str, _TensorPlatformBoundary] = {
         TensorDataPlane.HOST_BRIDGE,
         ("cpu", "cuda"),
     ),
+    "libuipc": _TensorPlatformBoundary(
+        TensorExecution.HOST_BRIDGE,
+        TensorProcessTopology.IN_PROCESS,
+        TensorDataPlane.HOST_BRIDGE,
+        ("cuda",),
+    ),
     "enjade": _TensorPlatformBoundary(
         TensorExecution.DEVICE_RESIDENT,
         TensorProcessTopology.IN_PROCESS,
@@ -257,6 +263,7 @@ _TENSOR_WORKER_REQUIREMENTS = {
     "drake": "In-process; no external Python worker",
     "mjwarp": "In-process; no external Python worker",
     "newton": "In-process; no external Python worker",
+    "libuipc": "In-process CUDA pyuipc; no external Python worker",
     "enjade": "In-process; no external Python worker",
     "superdex": "In-process; no external Python worker",
     "genesis": "In-process; no external Python worker",
@@ -1093,6 +1100,66 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare(
             "contact.query", exact, "World wrenches per rigid cluster for mesh and plane contacts"
         )
+    elif known_profile and name == "libuipc":
+        for feature in FEATURES:
+            if feature not in values or feature in tensor_features:
+                declare(feature, unsupported, "Outside the fixed-base libuipc ABD/FEM profile")
+        for feature in (
+            "asset.mjcf",
+            "entity.single_articulation",
+            "root.fixed",
+            "joint.hinge",
+            "joint.slide",
+            "actuator.position",
+            "collision.rigid",
+            "reset.state",
+        ):
+            declare(feature, exact, "Validated fixed-base scalar MJCF ABD articulation subset")
+        declare(
+            "entity.multiple",
+            exact,
+            "Fixed-base MJCF entities in replicated native subscenes",
+            (
+                CapabilityCondition("entity.asset_format", "mjcf"),
+                CapabilityCondition("entity.variant", "none"),
+                CapabilityCondition("entity.kinematic", "none"),
+            ),
+        )
+        declare(
+            "tensor.execution",
+            exact,
+            "HOST_BRIDGE: CUDA solver with explicit host effort and reset ingress",
+        )
+        declare("tensor.process_topology", exact, "in_process")
+        declare("tensor.data_plane", exact, "host_bridge")
+        declare("tensor.torch_devices", exact, "CUDA")
+        declare(
+            "tensor.stream_event_ownership",
+            exact,
+            "Synchronous native D2D state and measured host ingress",
+        )
+        for feature in (
+            "tensor.state_views",
+            "tensor.state_fields",
+            "tensor.sensor_views",
+            "tensor.stepping",
+            "tensor.selected_reset",
+            "tensor.selected_reset_publication",
+            "tensor.reset_randomization",
+            "tensor.device_reset_randomization",
+            "tensor.packed_reset",
+            "tensor.packed_host_bridge",
+        ):
+            declare(
+                feature,
+                exact,
+                "Stable CUDA state carriers and host-mediated selected native commits",
+            )
+        declare(
+            "state.final_refresh",
+            exact,
+            "Public joint and nodal state republished after native step",
+        )
     elif known_profile:
         declare("asset.mjcf", exact, "MJCF entry point exists; importer-specific subsets apply.")
         declare("entity.single_articulation", exact, "One primary articulation is supported.")
@@ -1920,6 +1987,11 @@ def _tensor_platform_profile(name: str) -> TensorPlatformProfile:
                 "Supported: Linux ROCm with HIP Torch and exact gs.amdgpu (cuda); "
                 "no CPU or substitute-backend fallback"
             )
+    elif name == "libuipc":
+        cuda_runtime = "Required for the native CUDA solver and Torch state/control buffers"
+        linux_cuda = "Supported: Linux CUDA physics and explicit host-mediated effort/reset ingress"
+        macos_tensor_profile = "Unsupported; native CUDA runtime required"
+        rocm_tensor_profile = "Unsupported; native CUDA runtime required"
     else:
         cuda_runtime = "Required only when the learner requests CUDA state/control buffers"
         linux_cuda = "Supported: CPU-authoritative physics with optional CUDA Torch buffers"
