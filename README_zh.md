@@ -61,7 +61,7 @@ backend.step(ctrl)         # 热路径：校验数组和缓存句柄
 - [感知 co-design](docs/zh/perception-codesign.md) — render 与 ray 共用一条 body-pose plane、capability 协商与参考消费者；决策见其 [ADR](docs/zh/adr-perception-codesign.md)
 - [发布手册](docs/zh/release.md) — TestPyPI 检查与自动化生产发布
 - [EnJade CUDA 后端](docs/zh/enjade.md) — 需单独安装匹配 GPU 的 SDK
-- [软体仿真](docs/zh/deformable-simulation.md) — Newton、Isaac Sim 和 libuipc 刚柔耦合训练，以及独立软体仿真
+- [FEM 软体仿真](docs/zh/deformable-simulation.md) — Newton、Isaac Sim 和 libuipc 刚柔耦合训练，以及独立软体仿真
 - [SuperDex CPU 配置](docs/zh/superdex.md) — 实验性适配器与原生资产细节
 
 ## 开发
@@ -183,4 +183,4 @@ make package    # 构建用于检查的本地发行包
 
 ## 许可证
 
-Apache-2.0；见 [LICENSE](LICENSE)。
+MITNC-1.0（MIT + NO CLAUDE）；见 [LICENSE](LICENSE)。第三方组件保留各自的许可证与声明；见 [NOTICE](NOTICE) 与 [`licenses/Apache-2.0.txt`](licenses/Apache-2.0.txt)。

@@ -60,7 +60,7 @@ External worker roots can be configured with `UNISIM_ISAACGYM_HOME`, `UNISIM_ISA
 - [Perception co-design](docs/en/perception-codesign.md) — one body-pose plane for ray and render, capability negotiation, and the reference consumer; decisions in its [ADR](docs/en/adr-perception-codesign.md)
 - [Release runbook](docs/en/release.md) — TestPyPI checks and automated production publishing
 - [EnJade CUDA backend](docs/en/enjade.md) — install the GPU-specific SDK separately
-- [Deformable simulation](docs/en/deformable-simulation.md) — Newton, Isaac Sim and libuipc coupled training, and standalone deformable profiles
+- [FEM deformable simulation](docs/en/deformable-simulation.md) — Newton, Isaac Sim and libuipc coupled training, and standalone deformable profiles
 - [SuperDex CPU profile](docs/en/superdex.md) — experimental adapter and native-asset details
 
 ## Development
@@ -183,4 +183,4 @@ When you use a specific backend through UniSim, please also cite the correspondi
 
 ## License
 
-Apache-2.0; see [LICENSE](LICENSE).
+MITNC-1.0 (MIT + NO CLAUDE); see [LICENSE](LICENSE). Third-party components keep their own licenses and notices; see [NOTICE](NOTICE) and [`licenses/Apache-2.0.txt`](licenses/Apache-2.0.txt).
