@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 
@@ -32,6 +33,7 @@ class TensorIO:
             ]
         )
         self.device = self.mask.device
+        self._native: dict[str, list[Any]] = {}
         shape = (len(sim.worlds), len(sim.worlds[0].model.joints))
         for state, control in self.rows:
             if (
@@ -121,20 +123,46 @@ class TensorIO:
                 control[:, 3].fill_(self.kp)
                 control[:, 4].fill_(self.kd)
 
-    def upload(self, ctrl: Any) -> None:
+    def native_state(self, worlds: Any) -> dict[str, Any]:
+        if not self.rows:
+            raise ValueError("Native snapshots require enjade_joint_io=False")
+        if not self._native:
+            self._native = {
+                name: [self.torch.from_dlpack(getattr(w, name)) for w in worlds]
+                for name in ("position_data", "body_pose")
+            }
+            self._native["joint_state"] = [row[0] for row in self.rows]
+        return {name: self.torch.stack(rows) for name, rows in self._native.items()}
+
+    def upload_commands(self, commands: Any, active: Sequence[bool] | None) -> None:
+        if not self.rows or not self.preserve_control:
+            raise ValueError("Full commands require native position models without joint I/O")
+        self._validate_control(commands, (*self.views["ctrl"].shape, 5))
+        controls = [row[1] for row in self.rows]
+        values = list(commands.detach().unbind())
+        if active is not None:
+            controls = [row for row, keep in zip(controls, active, strict=True) if keep]
+            values = [row for row, keep in zip(values, active, strict=True) if keep]
+        self.torch._foreach_copy_(controls, values)
+        self.torch.cuda.current_stream(self.device).synchronize()
+
+    def _validate_control(self, ctrl: Any, shape: tuple[int, ...]) -> None:
         torch = self.torch
         if (
             not isinstance(ctrl, torch.Tensor)
             or ctrl.device != self.device
             or ctrl.dtype != torch.float32
-            or ctrl.shape != self.views["ctrl"].shape
+            or ctrl.shape != shape
             or not ctrl.is_contiguous()
             or not torch.isfinite(ctrl).all().item()
         ):
             raise ValueError(
-                f"Expected finite contiguous float32 ctrl on {self.device} "
-                f"with shape {tuple(self.views['ctrl'].shape)}"
+                f"Expected finite contiguous float32 ctrl on {self.device} with shape {shape}"
             )
+
+    def upload(self, ctrl: Any) -> None:
+        torch = self.torch
+        self._validate_control(ctrl, tuple(self.views["ctrl"].shape))
         self.views["ctrl"].copy_(ctrl.detach())
         if self.write is not None:
             self.write.replay()

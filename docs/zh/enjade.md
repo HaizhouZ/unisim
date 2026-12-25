@@ -74,6 +74,16 @@ backend.close()
 
 要保留文件路径，可用 `SceneCfg(model_file="robot.npz")` 传入由 `enjade.Model.save` 保存的原生模型。模型提供初始姿态、平面和各关节增益。直接传入内存中的模型时没有源文件路径。
 
+## 独立环境错误与原生指令
+
+默认步进失败会抛出 `BackendError`。启用 `enjade_recover_world_errors=True` 后，数值错误（非有限状态 2、局部 PCG 16、DAT 32 或其组合）会在发布状态前仅重置出错环境。支持单环境，多环境要求独立时钟。容量不足、未知错误码、多环境共享时钟错误和重置失败仍会中断执行。
+
+发生恢复时，`step_tensor` 和 `step_joint_commands` 返回长度为 `num_envs` 的 CUDA int32 向量 `simulation_error` 与 `failed_frame`。零表示未受影响。调用方应终止错误码非零的回合，丢弃当步奖励并重置任务历史。正常步进返回 `None`。
+
+使用 `enjade_joint_io=False` 的固定基座编译模型也支持仿射刚体。可选的 `enjade_model_variant(index, model)` 在捕获前修改各环境的独立模型副本，须保持状态布局。`enjade_cache_capacity` 设置搜索缓存容量。位置模式下，`step_joint_commands` 接收形状为 [环境数, 关节数, 5] 的连续 CUDA float32 指令，依次为位置、速度、前馈、kp、kd。可用主机布尔序列 `active` 暂停未选中的环境。`get_native_state()` 在 CUDA 上生成 position_data、body_pose 和 joint_state 的快照。
+
+在位置模式和 `enjade_joint_io=False` 下，通过 `enjade_controller` 传入 EnJade 设备端控制器，并指定正整数 `enjade_record_frames`。控制器负责生成指令。使用 `step_trajectory(nsteps, active=...)` 推进，使用 `get_trajectory_records()` 借用原生记录。各环境只有截至最后完成帧的记录有效，重置或关闭前请先复制。错误处理与张量步进一致。
+
 ## 控制与状态
 
 - 每个可动 URDF 关节对应一个控制量，按 `get_actuator_joint_names()` 排列。输入为连续、数值有限的 float32 CUDA 张量，形状为 `[num_envs, num_actuators]`。一次调用的所有子步使用同一条指令。

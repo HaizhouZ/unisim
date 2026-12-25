@@ -74,6 +74,16 @@ A compiled model retains collision exclusions and per-joint position gains, incl
 
 To retain a file path, pass `SceneCfg(model_file="robot.npz")` with a native file produced by `enjade.Model.save`. The model supplies its initial pose, planes and per-joint gains. An in-memory model has no source path.
 
+## Independent failures and native commands
+
+By default a failed step raises `BackendError`. With `enjade_recover_world_errors=True`, a numerical rejection (nonfinite state 2, local PCG 16, DAT 32 or combinations) resets only rejected worlds before publishing state. A single world is supported. Multi-world recovery requires independent clocks. Capacity errors, unknown codes, shared-clock failures and failed resets remain fatal.
+
+On recovery `step_tensor` and `step_joint_commands` return `simulation_error` and `failed_frame` as CUDA int32 vectors of length `num_envs`. Zero denotes unaffected rows. Terminate those episodes whose error is nonzero, discard their reward and reset task history. A successful step returns `None`.
+
+Compiled fixed-base models with `enjade_joint_io=False` also support affine bodies. The optional `enjade_model_variant(index, model)` callback edits each private clone before capture and must preserve state layout. `enjade_cache_capacity` sets the search cache capacity. In position mode `step_joint_commands` accepts contiguous CUDA float32 commands shaped [worlds, joints, 5] in native position, velocity, feedforward, kp, kd order. Pass a host boolean sequence as `active` to park unselected worlds. `get_native_state()` snapshots position_data, body_pose and joint_state on CUDA.
+
+Pass an EnJade device controller via `enjade_controller` with a positive `enjade_record_frames` in position mode with `enjade_joint_io=False`. The controller owns command generation. Use `step_trajectory(nsteps, active=...)` to advance and `get_trajectory_records()` to borrow the native records. Only frames through each world's last completed frame are valid. Copy them before reset or close. The same failure policy applies as for tensor stepping.
+
 ## Control and state
 
 - Each moving URDF joint supplies one control in `get_actuator_joint_names()` order. Pass contiguous finite float32 CUDA controls shaped `[num_envs, num_actuators]`. One command is held across all substeps.

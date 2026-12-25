@@ -670,6 +670,73 @@ def test_compiled_gains(arm, cuda, joint_io):
         b.close()
 
 
+def test_bound_trajectory_owns_commands(arm, cuda):
+    pytest.importorskip("enjade")
+    from enjade.model.trajectory import IndependentJointTrajectories, RecordedJointTrajectory
+
+    tracks = [
+        RecordedJointTrajectory(np.array([[0], [x], [x]], dtype=np.float32))
+        for x in (0.1, -0.1)
+    ]
+    b = create_backend(
+        "enjade",
+        SceneCfg(model_file=arm),
+        num_envs=2,
+        enjade_joint_io=False,
+        enjade_controller=IndependentJointTrajectories(tracks),
+        enjade_record_frames=2,
+    )
+    try:
+        with pytest.raises(BackendError, match="controller"):
+            b.step_tensor(cuda.zeros(2, 1, device="cuda"))
+        with pytest.raises(BackendError, match="controller"):
+            b.step_joint_commands(cuda.zeros(2, 1, 5, device="cuda"))
+        assert b.step_trajectory(1, active=[True, False]) is None
+        assert b.step_trajectory(1) is None
+        records = b.get_trajectory_records()
+        assert len(records) == 2
+        assert records[0].controls[2].numpy()[0, 0] == pytest.approx(0.1)
+        assert records[1].controls[1].numpy()[0, 0] == pytest.approx(-0.1)
+        assert [w["completed"] for w in b._run.result()["worlds"]] == [2, 1]
+    finally:
+        b.close()
+
+
+def test_native_commands_preserve_parked_world(arm, cuda):
+    sdk = pytest.importorskip("enjade")
+    model = sdk.SceneCfg(robot=sdk.URDFCfg(path=arm)).to_model()
+    original = model.joints[0].kp
+
+    def tune(index, clone):
+        clone.joints[0].kp = 20.0 + index
+
+    b = create_backend(
+        "enjade",
+        model,
+        num_envs=2,
+        enjade_joint_io=False,
+        enjade_model_variant=tune,
+    )
+    try:
+        assert original == model.joints[0].kp
+        b.reset_default()
+        initial = b.get_native_state()
+        before = cuda.from_dlpack(b._sim.worlds[1].joint_control).clone()
+        assert before[0, 3] == 21
+        ctrl = cuda.tensor([[[0.2, 0.1, 0.0, 30.0, 1.0]]], device="cuda").repeat(2, 1, 1)
+        with pytest.raises(ValueError, match="shape"):
+            b.step_joint_commands(ctrl[:, :, 0])
+        assert b.step_joint_commands(ctrl, active=[True, False]) is None
+        after = b.get_native_state()
+        for key, tensor in initial.items():
+            cuda.testing.assert_close(after[key][1], tensor[1])
+        assert not cuda.equal(after["joint_state"][0], initial["joint_state"][0])
+        cuda.testing.assert_close(cuda.from_dlpack(b._sim.worlds[1].joint_control), before)
+        cuda.testing.assert_close(cuda.from_dlpack(b._sim.worlds[0].joint_control), ctrl[0])
+    finally:
+        b.close()
+
+
 def test_compiled_without_link_frames(arm, cuda):
     sdk = pytest.importorskip("enjade")
     model = sdk.SceneCfg(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from os import PathLike
 from pathlib import Path
@@ -39,7 +39,7 @@ from unisim.scene.config import SceneCfg, require_scene_composition_support
 
 from . import dependencies
 from .articulation import Articulation
-from .sources import resolve_source, simulation_config
+from .sources import model_root, resolve_source, simulation_config
 from .tensor_io import TensorIO
 
 if TYPE_CHECKING:
@@ -65,6 +65,11 @@ class EnJadeBackend(SimBackend):
         *,
         enjade_simulation_cfg: enjade.SimulationCfg | None = None,
         enjade_joint_io: bool = True,
+        enjade_recover_world_errors: bool = False,
+        enjade_model_variant: Callable[[int, Any], None] | None = None,
+        enjade_cache_capacity: int = 0,
+        enjade_controller: Any = None,
+        enjade_record_frames: int = 0,
         body_state_required: bool = False,
         tracked_body_names: Sequence[str] | None = None,
         enjade_device: str = "cuda:0",
@@ -80,6 +85,18 @@ class EnJadeBackend(SimBackend):
         enjade_planes: Mapping[str, Any] | None = None,
         enjade_sensors: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
+        if not isinstance(enjade_recover_world_errors, bool):
+            raise TypeError("enjade_recover_world_errors must be bool")
+        self._recover_world_errors = enjade_recover_world_errors
+        self._trajectory = enjade_controller is not None
+        if self._trajectory:
+            if enjade_joint_io or enjade_control_mode != "position":
+                raise ValueError("Native controllers require position mode without joint I/O")
+            enjade_record_frames = _positive(enjade_record_frames, "enjade_record_frames")
+        elif enjade_record_frames != 0:
+            raise ValueError("Recording requires enjade_controller")
+        if isinstance(enjade_cache_capacity, bool) or enjade_cache_capacity != 0:
+            _positive(enjade_cache_capacity, "enjade_cache_capacity")
         if enjade_sensors and not enjade_joint_io:
             raise ValueError("EnJade sensors require enjade_joint_io=True")
         if isinstance(scene, SceneCfg):
@@ -147,12 +164,44 @@ class EnJadeBackend(SimBackend):
             if self._floating and not enjade_joint_io:
                 raise NotImplementedError("Floating roots require enjade_joint_io")
             compiled = isinstance(source, sdk.Model)
+            if cfg.solver.affine_bodies and (enjade_joint_io or not compiled):
+                raise NotImplementedError(
+                    "Affine bodies require a compiled model and enjade_joint_io=False"
+                )
             self._compiled = compiled
             if not compiled:
                 enjade_kp = 20.0 if enjade_kp is None else enjade_kp
                 enjade_kd = 1.0 if enjade_kd is None else enjade_kd
             try:
-                self._sim = sdk.Simulation(source, cfg=cfg, num_envs=self._count)
+
+                def variant(index: int) -> Any:
+                    if enjade_model_variant is None:
+                        return source
+                    if not compiled or enjade_joint_io:
+                        raise ValueError("Model variants require compiled models without joint I/O")
+                    model = source.clone()
+                    enjade_model_variant(index, model)
+                    if (
+                        model_root(model) != root
+                        or tuple(model.joint_names) != tuple(source.joint_names)
+                        or [b.name for b in model.bodies] != [b.name for b in source.bodies]
+                        or model.rest.shape != source.rest.shape
+                        or tuple(model.shell_names) != tuple(source.shell_names)
+                        or model.soft_vertex_count != source.soft_vertex_count
+                        or any(
+                            model.vertex_slice(k) != source.vertex_slice(k)
+                            for k in source.shell_names
+                        )
+                    ):
+                        raise ValueError("EnJade variants must preserve the state layout")
+                    return model
+
+                self._sim = sdk.Simulation(
+                    variant(0), cfg=cfg, num_envs=self._count, cache_capacity=enjade_cache_capacity
+                )
+                if enjade_model_variant is not None:
+                    for index in range(1, self._count):
+                        self._sim.replace_world(index, variant(index), None, None)
                 self._contact_supported = not (
                     self.model.analytic_collision
                     or self.model.contact.reference_area
@@ -176,6 +225,10 @@ class EnJadeBackend(SimBackend):
                         world.initial_control.copy_(control)
                 if enjade_joint_io:
                     self._run = self._sim.capture_run(joint_io=enjade_control_mode)
+                elif self._trajectory:
+                    self._run = self._sim.capture_run(
+                        controller=enjade_controller, record=enjade_record_frames
+                    )
                 else:
                     self._run = self._sim.capture_run()
                 if enjade_joint_io and getattr(self._run, "joint_io", None) is None:
@@ -571,13 +624,37 @@ class EnJadeBackend(SimBackend):
                 raise ValueError(f"Expected {self._io.device}")
         return dict(self._io.cloth[name])
 
-    def _finish(self) -> None:
+    def _finish(self, *, stepping: bool = False) -> dict | None:
         status = self._run.result()
         if status["error"]:
-            raise BackendError(f"EnJade device run failed: {status}")
+            if not stepping or not self._recover_world_errors:
+                raise BackendError(f"EnJade device run failed: {status}")
+            clocks = status.get("worlds", [status])
+            codes = [clock["error"] for clock in clocks]
+            # Only numerical rejections are local. Capacity, recording and unknown
+            # failures require operator intervention, even on independent clocks.
+            if (
+                len(clocks) != self.num_envs
+                or (self.num_envs > 1 and not self._run.independent)
+                or status["error"] & ~(2 | 16 | 32)
+                or int(np.bitwise_or.reduce(codes)) != status["error"]
+            ):
+                raise BackendError(f"EnJade device run failed: {status}")
+            # Never publish the rejected state. reset_default also verifies the
+            # reset via a strict _finish and refreshes all bound tensor views.
+            self.reset_default(np.flatnonzero(codes))
+            return {
+                key: self._torch.tensor(
+                    [clock[field] for clock in clocks],
+                    device=self._io.device,
+                    dtype=self._torch.int32,
+                )
+                for key, field in (("simulation_error", "error"), ("failed_frame", "failed_frame"))
+            }
         self._io.refresh()
         if self._art is not None:
             self._art.refresh()
+        return None
 
     def set_pre_step_control(self, fn: PreStepControlFn | None) -> None:
         if fn is not None:
@@ -585,12 +662,62 @@ class EnJadeBackend(SimBackend):
 
     def step_tensor(self, ctrl: Any, nsteps: int = 1) -> dict | None:
         self._check_open()
+        if self._trajectory:
+            raise BackendError("Bound controller owns commands, use step_trajectory")
         steps = _positive(nsteps, "nsteps")
         with self._torch.cuda.device(0):
             self._io.upload(ctrl)
             self._run.launch(steps)
-            self._finish()
-        return None
+            return self._finish(stepping=True)
+
+    def get_native_state(self) -> dict[str, Any]:
+        """Snapshot native vertex positions, affine poses and joint triples on CUDA."""
+        self._check_open()
+        return self._io.native_state(self._sim.worlds)
+
+    def get_trajectory_records(self) -> tuple[Any, ...]:
+        """Borrow native recordings for a bound controller, valid until close."""
+        self._check_open()
+        if not self._trajectory:
+            raise BackendError("No bound controller")
+        return tuple(self._run.records)
+
+    def step_trajectory(self, nsteps: int, *, active: Sequence[bool] | None = None) -> dict | None:
+        """Run the bound controller on selected independent clocks."""
+        self._check_open()
+        if not self._trajectory:
+            raise BackendError("No bound controller")
+        return self._advance_selected(_positive(nsteps, "nsteps"), active)
+
+    def step_joint_commands(
+        self, commands: Any, *, active: Sequence[bool] | None = None
+    ) -> dict | None:
+        """Advance one frame with complete native position/velocity/feedforward/PD commands."""
+        self._check_open()
+        if self._trajectory:
+            raise BackendError("Bound controller owns commands, use step_trajectory")
+        if commands is None:
+            raise ValueError("Expected joint commands")
+        return self._advance_selected(1, active, commands)
+
+    def _advance_selected(
+        self, count: int, active: Sequence[bool] | None, commands: Any = None
+    ) -> dict | None:
+        steps: int | list[int] = count
+        if active is not None:
+            if len(active) != self.num_envs or not all(isinstance(x, bool) for x in active):
+                raise ValueError("Expected one bool per world")
+            if not any(active):
+                return None
+            if not all(active):
+                if not self._run.independent:
+                    raise BackendError("Partial stepping requires independent clocks")
+                steps = [count if x else 0 for x in active]
+        with self._torch.cuda.device(0):
+            if commands is not None:
+                self._io.upload_commands(commands, active)
+            self._run.launch(steps)
+            return self._finish(stepping=True)
 
     def reset_default(
         self, env_ids: Sequence[int] | np.ndarray | None = None, *, mask: Any = None

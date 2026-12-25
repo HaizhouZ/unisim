@@ -16,8 +16,6 @@ def simulation_config(
         cfg = sdk.SimulationCfg(dt=0.01)
     elif not isinstance(cfg, sdk.SimulationCfg):
         raise TypeError("enjade_simulation_cfg must be an enjade.SimulationCfg")
-    if cfg.solver.affine_bodies:
-        raise NotImplementedError("UniSim EnJade state views require 6D rigid bodies")
     solver = cfg.solver if inner is None else replace(cfg.solver, inner=int(inner))
     return replace(
         cfg,
